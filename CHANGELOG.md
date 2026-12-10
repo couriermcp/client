@@ -2,6 +2,19 @@
 
 All notable changes to `@couriermcp/client` are documented in this file.
 
+## [1.2.2] - 2026-12-11
+
+### Changed
+- **`couriermcp watch` idle polling cut by ~97%**: while the WebSocket Hibernation channel is healthy, the `POST /v1/relay/poll` safety backstop now runs every 30 minutes instead of every 60 seconds (at most 48 idle polls/day per shop instead of 1,440), greatly reducing idle Cloudflare Workers / Durable Object / KV requests. The 25-second `ping`/`pong` keepalive (Durable Object auto-response, no DO request cost) is unchanged.
+- Local upkeep (dirty status flush + `blocked_session` retry) runs on its own 60-second timer and only when local work is pending. It never calls `/v1/relay/poll`.
+
+### Added
+- **WebSocket `pong` timeout detection**: a half-open or zombie socket with no activity for 60 seconds is closed (`4000 pong_timeout`, logged as `ws_pong_timeout`) and reconnected with backoff.
+- **Automatic catch-up on reconnect**: every `hello.ok` after a disconnect immediately runs a catch-up poll, status flush and blocked-job retry, so orders missed while offline are recovered at once. When the socket drops, the watcher returns to `intervalMs` (3 s) HTTP polling until it reconnects.
+
+### Unchanged
+- HTTP fallback behaviour when the WebSocket is unavailable or not ready (`intervalMs` = 3000 ms).
+
 ## [1.2.1] - 2026-12-10
 
 ### Highlights

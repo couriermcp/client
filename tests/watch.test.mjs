@@ -301,6 +301,143 @@ test('`couriermcp pair` never prints pairing secrets with --json or a non-TTY st
   }
 });
 
+class FakeSocket {
+  static all = [];
+  constructor(url) {
+    this.url = url;
+    this.sent = [];
+    this.closed = null;
+    FakeSocket.all.push(this);
+  }
+  send(data) { this.sent.push(data); }
+  close(code, reason) {
+    if (this.closed) return;
+    this.closed = {code, reason};
+    queueMicrotask(() => this.onclose?.());
+  }
+  ready() { this.onmessage({data: JSON.stringify({type: 'hello.ok'})}); }
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function waitFor(check, label, ms = 3000) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(5)) if (await check()) return;
+  assert.fail(`timed out waiting for ${label}`);
+}
+
+// A paired shop whose watcher runs the real start() lifecycle over a fake socket.
+async function liveShop(options = {}) {
+  const ctx = await pairedShop();
+  await ctx.watcher.stop();
+  FakeSocket.all = [];
+  ctx.events = [];
+  ctx.clock = Date.now();
+  ctx.watcher = new RelayWatcher({
+    dataDir: ctx.dataDir, engine: ctx.engine, printer: ctx.printer, WebSocketImpl: FakeSocket,
+    logger: event => ctx.events.push(event), now: () => ctx.clock, ...options,
+  });
+  await ctx.watcher.start();
+  ctx.polls = () => ctx.relay.calls.filter(c => c.path === '/v1/relay/poll' && c.body.maxOrders > 0).length;
+  return ctx;
+}
+
+test('healthy WebSocket: 30-minute poll backstop, no idle /v1/relay/poll storm', async () => {
+  const ctx = await liveShop({intervalMs: 20, pingMs: 10, localMaintenanceMs: 10});
+  try {
+    assert.equal(ctx.watcher.catchUpMs, 30 * 60 * 1000);
+    const ws = FakeSocket.all[0];
+    ws.ready();
+    const polls = ctx.polls();
+    assert.equal(polls, 1, 'only the startup poll');
+    for (let i = 0; i < 20; i++) {
+      await sleep(10);
+      ws.onmessage({data: 'pong'});
+    }
+    assert.equal(ctx.polls(), polls, 'no HTTP polls while the socket is healthy');
+    assert.ok(ws.sent.filter(m => m === 'ping').length >= 5, 'keepalive pings keep flowing');
+    assert.equal(ws.closed, null);
+  } finally {
+    await cleanup(ctx);
+  }
+});
+
+test('zombie WebSocket: pong timeout closes, reconnects and catches up missed orders on hello.ok', async () => {
+  const ctx = await liveShop({intervalMs: 60000, pingMs: 10, pongTimeoutMs: 1000, reconnectBaseMs: 5});
+  try {
+    const first = FakeSocket.all[0];
+    first.ready();
+    await sleep(30);
+    assert.equal(first.closed, null, 'fresh activity keeps the socket');
+
+    const made = await ctx.phone.makeLink();
+    const order = await customerOrder({phone: ctx.phone, ...made, publicKeyJwk: ctx.watcher.keys.publicKeyJwk});
+    ctx.relay.orders.push(order);
+    ctx.clock += 1001;
+    await waitFor(() => first.closed, 'stale socket close');
+    assert.deepEqual(first.closed, {code: 4000, reason: 'pong_timeout'});
+    assert.ok(ctx.events.includes('ws_pong_timeout'));
+    assert.equal(ctx.watcher.wsReady, false);
+
+    await waitFor(() => FakeSocket.all.length === 2, 'reconnect');
+    const polls = ctx.polls();
+    assert.equal(await job(ctx, order.linkId), null, 'missed order not fetched yet');
+    FakeSocket.all[1].ready();
+    await waitFor(() => ctx.polls() === polls + 1, 'catch-up poll');
+    await waitFor(async () => (await job(ctx, order.linkId))?.state === 'awaiting_confirmation', 'missed order recovered');
+  } finally {
+    await cleanup(ctx);
+  }
+});
+
+test('WebSocket not ready or dropped: falls back to intervalMs HTTP polling', async () => {
+  const ctx = await liveShop({intervalMs: 20, reconnectBaseMs: 60000});
+  try {
+    await waitFor(() => ctx.polls() >= 4, 'fallback polls before hello.ok');
+    const ws = FakeSocket.all[0];
+    ws.ready();
+    await sleep(30);
+    const healthy = ctx.polls();
+    await sleep(100);
+    assert.ok(ctx.polls() <= healthy + 1, 'polling stops once the socket is ready');
+    ws.close(1006, 'gone');
+    await waitFor(() => ctx.polls() >= healthy + 4, 'fallback polls after the drop');
+    assert.equal(ctx.watcher.wsReady, false);
+  } finally {
+    await cleanup(ctx);
+  }
+});
+
+test('local maintenance flushes statuses and retries blocked jobs without polling; stop() clears every timer', async () => {
+  const ctx = await liveShop({pingMs: 10, localMaintenanceMs: 15});
+  try {
+    const ws = FakeSocket.all[0];
+    ws.ready();
+    const a = await deliver(ctx);
+    const b = await deliver(ctx);
+    await ctx.watcher.saveJob({...(await job(ctx, a.linkId)), statusDirty: true, lastStatus: 'awaiting_confirmation'});
+    await ctx.watcher.saveJob({...(await job(ctx, b.linkId)), state: 'blocked_session'});
+    const polls = ctx.polls();
+    const acks = ctx.relay.statuses.length;
+
+    await waitFor(async () => (await job(ctx, a.linkId)).statusDirty === false, 'dirty status flushed');
+    await waitFor(async () => (await job(ctx, b.linkId)).state === 'awaiting_confirmation', 'blocked job retried');
+    assert.ok(ctx.relay.statuses.length > acks);
+    assert.equal(ctx.polls(), polls, 'maintenance never calls /v1/relay/poll');
+
+    await ctx.watcher.stop();
+    assert.equal(ctx.watcher.timers.size, 0);
+    assert.equal(ctx.watcher.loopTimer, null);
+    assert.equal(ctx.watcher.pingTimer, null);
+    const calls = ctx.relay.calls.length;
+    const pings = ws.sent.length;
+    await sleep(60);
+    assert.equal(ctx.relay.calls.length, calls, 'no work after stop()');
+    assert.equal(ws.sent.length, pings, 'no pings after stop()');
+    assert.equal(FakeSocket.all.length, 1, 'no reconnect after stop()');
+  } finally {
+    await cleanup(ctx);
+  }
+});
+
 test('RID from the poll response is remembered for AAD and pairing', async () => {
   const ctx = await pairedShop();
   try {

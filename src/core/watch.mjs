@@ -18,6 +18,10 @@ export const RPC_MAX_SKEW_MS = 120 * 1000;
 const SEEN_RPC_MS = 10 * 60 * 1000;
 const RESTART_SKEW_MS = 5000;
 const PING_MS = 25 * 1000;
+const PONG_TIMEOUT_MS = 60 * 1000;
+// With a healthy socket the HTTP poll is only a safety backstop: 48 polls/day instead of 1,440.
+const WS_CATCH_UP_MS = 30 * 60 * 1000;
+const LOCAL_MAINTENANCE_MS = 60 * 1000;
 const LINK_ID_RE = /^[A-Za-z0-9_-]{22}$/;
 const CALL_ID_RE = /^[A-Za-z0-9_-]{22}$/;
 const HK_PHONE_RE = /^[4-9]\d{7}$/;
@@ -107,7 +111,8 @@ function wsUrl(apiUrl, rid) {
 export class RelayWatcher {
   constructor({
     dataDir, engine, printer = null, WebSocketImpl = globalThis.WebSocket, logger = () => {},
-    now = () => Date.now(), intervalMs = 3000, catchUpMs = 60000, useWebSocket = true,
+    now = () => Date.now(), intervalMs = 3000, catchUpMs = WS_CATCH_UP_MS, useWebSocket = true,
+    localMaintenanceMs = LOCAL_MAINTENANCE_MS, pingMs = PING_MS, pongTimeoutMs = PONG_TIMEOUT_MS, reconnectBaseMs = 1000,
   }) {
     this.dataDir = dataDir;
     this.engine = engine;
@@ -119,6 +124,16 @@ export class RelayWatcher {
     this.now = now;
     this.intervalMs = intervalMs;
     this.catchUpMs = catchUpMs;
+    this.localMaintenanceMs = localMaintenanceMs;
+    this.pingMs = pingMs;
+    this.pongTimeoutMs = pongTimeoutMs;
+    this.reconnectBaseMs = reconnectBaseMs;
+    this.lastWsActivityAt = 0;
+    this.pingTimer = null;
+    this.loopTimer = null;
+    this.looping = false;
+    this.loopPending = false;
+    this.maintaining = false;
     this.paths = runtimePaths(dataDir);
     this.keyStore = new E2eeKeyStore(dataDir);
     this.seenRpcs = new Map();
@@ -148,9 +163,12 @@ export class RelayWatcher {
     this.stopped = false;
     await this.recover();
     if (connect) {
-      await this.pollOnce().catch(err => this.log('poll_failed', {code: err.code}));
-      await this.connectSocket();
-      this.schedule(() => this.loop(), this.wsReady ? this.catchUpMs : this.intervalMs);
+      let startupPolled = false;
+      await this.pollOnce().then(() => { startupPolled = true; }).catch(err => this.log('poll_failed', {code: err.code}));
+      // Only skip the first hello.ok catch-up if the startup poll above actually succeeded.
+      await this.connectSocket({catchUp: !startupPolled});
+      this.scheduleLoop(this.wsReady ? this.catchUpMs : this.intervalMs);
+      this.schedule(() => this.maintain(), this.localMaintenanceMs);
     }
     return this;
   }
@@ -159,9 +177,12 @@ export class RelayWatcher {
     this.stopped = true;
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
+    this.loopTimer = null;
     clearInterval(this.pingTimer);
+    this.pingTimer = null;
     try { this.ws?.close(1000, 'shutdown'); } catch { /* already closed */ }
     this.ws = null;
+    await Promise.all([this.loopRun, this.maintenanceRun].map(run => run?.catch(() => {})));
     await this.chain.catch(() => {});
     await this.lock?.release();
   }
@@ -174,19 +195,75 @@ export class RelayWatcher {
     }, ms);
     timer.unref?.();
     this.timers.add(timer);
+    return timer;
+  }
+
+  // Only one poll loop timer is ever pending; rescheduling replaces it.
+  scheduleLoop(ms) {
+    if (this.stopped) return;
+    if (this.loopTimer) {
+      clearTimeout(this.loopTimer);
+      this.timers.delete(this.loopTimer);
+    }
+    this.loopTimer = this.schedule(() => {
+      this.loopTimer = null;
+      this.loop();
+    }, ms);
   }
 
   async loop() {
     if (this.stopped) return;
-    try {
+    if (this.looping) {
+      this.loopPending = true;
+      return;
+    }
+    this.looping = true;
+    this.loopRun = (async () => {
       await this.pollOnce();
       await this.flushStatuses();
       await this.retryBlocked();
       if (!this.ws && this.keys.rid) await this.connectSocket();
+    })();
+    try {
+      await this.loopRun;
     } catch (err) {
       this.log('poll_failed', {code: err.code});
+    } finally {
+      this.looping = false;
     }
-    this.schedule(() => this.loop(), this.wsReady ? this.catchUpMs : this.intervalMs);
+    if (this.loopPending) {
+      this.loopPending = false;
+      this.scheduleLoop(0);
+    } else {
+      this.scheduleLoop(this.wsReady ? this.catchUpMs : this.intervalMs);
+    }
+  }
+
+  // Local-only upkeep between backstop polls: never calls /v1/relay/poll. Without
+  // a ready socket the HTTP loop already does this every intervalMs.
+  async maintain() {
+    if (this.stopped) return;
+    if (this.wsReady && !this.maintaining && !this.looping) {
+      this.maintaining = true;
+      this.maintenanceRun = (async () => {
+        if (await this.hasPendingLocalWork()) {
+          await this.flushStatuses();
+          await this.retryBlocked();
+        }
+      })();
+      try {
+        await this.maintenanceRun;
+      } catch (err) {
+        this.log('maintenance_failed', {code: err.code});
+      } finally {
+        this.maintaining = false;
+      }
+    }
+    this.schedule(() => this.maintain(), this.localMaintenanceMs);
+  }
+
+  async hasPendingLocalWork() {
+    return (await this.listInbox()).some(job => job.statusDirty || job.state === 'blocked_session');
   }
 
   async reloadKeys() {
@@ -773,7 +850,7 @@ export class RelayWatcher {
   }
 
   // --- WebSocket (primary channel; HTTP poll is the catch-up fallback) ---
-  async connectSocket() {
+  async connectSocket({catchUp = true} = {}) {
     if (this.stopped || !this.WebSocketImpl || !this.keys.rid || this.ws) return;
     let ws;
     try {
@@ -784,7 +861,24 @@ export class RelayWatcher {
       return this.log('ws_failed', {code: err.code});
     }
     this.ws = ws;
+    let closed = false;
+    const handleClose = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+      if (this.ws !== ws) return;
+      const wasReady = this.wsReady;
+      this.wsReady = false;
+      this.ws = null;
+      if (this.stopped) return;
+      this.wsBackoff = Math.min(60000, (this.wsBackoff || this.reconnectBaseMs) * 2);
+      this.schedule(() => this.connectSocket(), this.wsBackoff);
+      // The pending loop may be a 30-minute backstop; fall back to HTTP polling now.
+      if (wasReady) this.scheduleLoop(this.intervalMs);
+    };
     ws.onopen = async () => {
+      this.lastWsActivityAt = this.now();
       try {
         const config = await this.engine.getConfig();
         const hello = {v: 1, type: 'hello', apiKey: config.apiKey, ...(await this.pcBody())};
@@ -796,6 +890,7 @@ export class RelayWatcher {
       }
     };
     ws.onmessage = event => {
+      this.lastWsActivityAt = this.now();
       if (event.data === 'pong') return;
       let msg;
       try {
@@ -807,9 +902,21 @@ export class RelayWatcher {
         this.wsReady = true;
         this.wsBackoff = 0;
         clearInterval(this.pingTimer);
-        this.pingTimer = setInterval(() => { try { ws.send('ping'); } catch { /* closed */ } }, PING_MS);
+        // A half-open socket never fires onclose, so a missing pong is treated as a drop.
+        this.pingTimer = setInterval(() => {
+          if (this.now() - this.lastWsActivityAt > this.pongTimeoutMs) {
+            this.log('ws_pong_timeout', {});
+            try { ws.close(4000, 'pong_timeout'); } catch { /* already closed */ }
+            handleClose();
+            return;
+          }
+          try { ws.send('ping'); } catch { /* closed */ }
+        }, this.pingMs);
         this.pingTimer.unref?.();
-        this.log('ws_connected', {});
+        this.log('ws_connected', {reconnect: catchUp});
+        // Recover anything missed while disconnected, then push the backstop out.
+        if (catchUp) this.loop();
+        else this.scheduleLoop(this.catchUpMs);
       } else if (msg.type === 'work') {
         this.handleWork(msg).catch(err => this.log('work_failed', {code: err.code}));
       } else if (msg.type === 'mcp_call') {
@@ -824,13 +931,7 @@ export class RelayWatcher {
         this.log('ws_error', {code: msg.error?.code});
       }
     };
-    ws.onclose = () => {
-      this.wsReady = false;
-      this.ws = null;
-      clearInterval(this.pingTimer);
-      this.wsBackoff = Math.min(60000, (this.wsBackoff || 1000) * 2);
-      this.schedule(() => this.connectSocket(), this.wsBackoff);
-    };
+    ws.onclose = handleClose;
     ws.onerror = () => {};
   }
 }
