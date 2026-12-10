@@ -1,0 +1,55 @@
+{
+  "name": "@couriermcp/client",
+  "version": "1.2.1",
+  "description": "Open-source zero-credential-custody local MCP, REST API, CLI & Web Order Helper client for CourierMCP (Hong Kong SF Express & JD Logistics).",
+  "type": "module",
+  "license": "MIT",
+  "author": "CourierMCP <hello@couriermcp.com>",
+  "homepage": "https://couriermcp.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/couriermcp/client.git"
+  },
+  "bugs": {
+    "url": "https://github.com/couriermcp/client/issues",
+    "email": "hello@couriermcp.com"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "couriermcp",
+    "sf-express",
+    "jd-logistics",
+    "hong-kong",
+    "shipping",
+    "ai-agents",
+    "hermes-agent",
+    "claude",
+    "codex",
+    "cursor",
+    "antigravity"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "couriermcp": "bin/couriermcp.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "service",
+    "LICENSE",
+    "README.md",
+    "SECURITY.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "start:mcp": "node ./bin/couriermcp.mjs mcp",
+    "start:serve": "node ./bin/couriermcp.mjs serve",
+    "start:desk": "node ./bin/couriermcp.mjs desk",
+    "start:watch": "node ./bin/couriermcp.mjs watch"
+  },
+  "dependencies": {}
+}

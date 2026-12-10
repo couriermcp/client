@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python 3 & label renderer dependencies
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Pillow, pypdf & poppler-utils
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install Pillow pypdf pypdfium2
+          sudo apt-get update && sudo apt-get install -y poppler-utils
+
+      - name: Run full test suite (including zero-credential-leak & repo-hygiene)
+        run: npm test

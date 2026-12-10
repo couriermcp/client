@@ -1,0 +1,18 @@
+# Best-effort Linux systemd --user service template for CourierMCP.
+# Install to ~/.config/systemd/user/couriermcp.service, replace /PATH/TO paths,
+# then run: systemctl --user daemon-reload && systemctl --user enable --now couriermcp
+# Note: Interactive Chrome logins require a graphical session (DISPLAY / WAYLAND_DISPLAY).
+[Unit]
+Description=CourierMCP Local REST & Streamable HTTP MCP Server
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/PATH/TO/couriermcp
+ExecStart=/usr/bin/node /PATH/TO/couriermcp/bin/couriermcp.mjs serve
+Restart=on-failure
+RestartSec=3
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target
