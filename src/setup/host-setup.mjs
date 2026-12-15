@@ -62,6 +62,21 @@ export function buildHostSnippet(host, {
       },
     };
   }
+  if (id === 'gemini' || id === 'gemini-cli') {
+    return {
+      format: 'json',
+      entry: {
+        mcpServers: {
+          couriermcp: {
+            command: nodePath,
+            args: [binPath, 'mcp'],
+          },
+        },
+      },
+      cliCommand: `gemini mcp add -s user couriermcp ${JSON.stringify(nodePath)} -- ${JSON.stringify(binPath)} mcp`,
+      remoteUrl: 'https://api.couriermcp.com/mcp',
+    };
+  }
   if (id === 'muse') {
     return {
       format: 'json',
@@ -121,6 +136,7 @@ export function buildHostSnippet(host, {
 
 export const museSettingsPath = (home = homedir()) => join(home, '.config', 'muse', 'settings.json');
 export const hermesConfigPath = (home = homedir()) => join(home, '.hermes', 'config.yaml');
+export const geminiSettingsPath = (home = homedir()) => join(home, '.gemini', 'settings.json');
 
 /**
  * Adds the local stdio server to Hermes Agent (~/.hermes/config.yaml).
@@ -212,10 +228,54 @@ export async function installMuseConfig({dryRun = false, home = homedir(), nodeP
   return {host: 'muse', target, updated: true, backup};
 }
 
+/**
+ * Adds the local stdio server to Gemini CLI settings (~/.gemini/settings.json).
+ * Existing entries are never overwritten and an unparseable file is left untouched.
+ */
+export async function installGeminiConfig({dryRun = false, home = homedir(), nodePath, binPath, now = () => Date.now()} = {}) {
+  const target = geminiSettingsPath(home);
+  const entry = buildHostSnippet('gemini', {...(nodePath ? {nodePath} : {}), ...(binPath ? {binPath} : {})}).entry.mcpServers.couriermcp;
+  let raw = null;
+  try {
+    raw = await readFile(target, 'utf8');
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  let current = {};
+  if (raw != null && raw.trim()) {
+    try {
+      current = JSON.parse(raw);
+    } catch {
+      throw Object.assign(new Error(`${target} is not valid JSON; fix it by hand, then rerun.`), {code: 'invalid_host_config'});
+    }
+    if (!current || typeof current !== 'object' || Array.isArray(current)) {
+      throw Object.assign(new Error(`${target} must contain a JSON object.`), {code: 'invalid_host_config'});
+    }
+    if (current.mcpServers != null && (typeof current.mcpServers !== 'object' || Array.isArray(current.mcpServers))) {
+      throw Object.assign(new Error(`${target}: mcpServers must be an object.`), {code: 'invalid_host_config'});
+    }
+  }
+  if (current.mcpServers?.couriermcp) return {host: 'gemini', target, updated: false, reason: 'already_configured'};
+  const next = {
+    ...current,
+    mcpServers: {...(current.mcpServers || {}), couriermcp: entry},
+  };
+  if (dryRun) return {host: 'gemini', target, dryRun: true, wouldWrite: next};
+  await mkdir(dirname(target), {recursive: true});
+  let backup = null;
+  if (raw != null) {
+    backup = `${target}.bak.${now()}`;
+    await copyFile(target, backup);
+  }
+  await writeFile(target, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  return {host: 'gemini', target, updated: true, backup};
+}
+
 export async function installHostConfig(host, {dryRun = false, home} = {}) {
   const id = String(host || '').toLowerCase();
   if (id === 'muse') return installMuseConfig({dryRun, ...(home ? {home} : {})});
   if (id === 'hermes' || id === 'hermes-agent') return installHermesConfig({dryRun, ...(home ? {home} : {})});
+  if (id === 'gemini' || id === 'gemini-cli') return installGeminiConfig({dryRun, ...(home ? {home} : {})});
   const snippet = buildHostSnippet(id);
 
   if (id === 'claude' && process.platform === 'darwin') {

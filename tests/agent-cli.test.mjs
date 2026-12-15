@@ -10,7 +10,7 @@ import {initConfig} from '../src/core/config-store.mjs';
 import * as E from '../src/core/e2ee.mjs';
 import {createAgentLink, createAgentToken, listAgents, parseScopesArg, revokeAgent, revokeAllAgents} from '../src/core/agents.mjs';
 import {RelayWatcher} from '../src/core/watch.mjs';
-import {hermesConfigPath, installHermesConfig, installHostConfig, installMuseConfig, museSettingsPath} from '../src/setup/host-setup.mjs';
+import {geminiSettingsPath, hermesConfigPath, installGeminiConfig, installHermesConfig, installHostConfig, installMuseConfig, museSettingsPath} from '../src/setup/host-setup.mjs';
 import {RID, RecordingPrinter, makeShop} from './relay-fakes.mjs';
 
 const BIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'couriermcp.mjs');
@@ -150,6 +150,62 @@ test('setup --host hermes merges into ~/.hermes/config.yaml without overwriting'
 
     const kept = await installHermesConfig({home});
     assert.deepEqual([kept.updated, kept.reason], [false, 'already_configured']);
+  } finally {
+    await rm(home, {recursive: true, force: true});
+  }
+});
+
+test('setup --host gemini merges into ~/.gemini/settings.json without overwriting', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'cmcp-gemini-'));
+  try {
+    const target = geminiSettingsPath(home);
+    const dry = await installGeminiConfig({home, dryRun: true});
+    assert.equal(dry.dryRun, true);
+    await assert.rejects(readFile(target), {code: 'ENOENT'});
+
+    const created = await installGeminiConfig({home, nodePath: '/usr/bin/node', binPath: '/opt/couriermcp.mjs'});
+    assert.deepEqual([created.updated, created.backup], [true, null]);
+    const written = JSON.parse(await readFile(target, 'utf8'));
+    assert.deepEqual(written.mcpServers.couriermcp, {
+      command: '/usr/bin/node',
+      args: ['/opt/couriermcp.mjs', 'mcp'],
+    });
+
+    await writeFile(target, JSON.stringify({theme: 'Default', mcpServers: {exa: {httpUrl: 'https://mcp.exa.ai/mcp'}}}));
+    const merged = await installHostConfig('gemini-cli', {home});
+    assert.equal(merged.updated, true);
+    const after = JSON.parse(await readFile(target, 'utf8'));
+    assert.equal(after.theme, 'Default');
+    assert.deepEqual(Object.keys(after.mcpServers).sort(), ['couriermcp', 'exa']);
+    assert.ok((await readdir(dirname(target))).some(f => f.startsWith('settings.json.bak.')));
+
+    after.mcpServers.couriermcp = {command: 'custom', args: ['mcp']};
+    await writeFile(target, JSON.stringify(after));
+    const kept = await installGeminiConfig({home});
+    assert.deepEqual([kept.updated, kept.reason], [false, 'already_configured']);
+    assert.equal(JSON.parse(await readFile(target, 'utf8')).mcpServers.couriermcp.command, 'custom');
+
+    await writeFile(target, '{ not json');
+    await assert.rejects(installGeminiConfig({home}), {code: 'invalid_host_config'});
+    assert.equal(await readFile(target, 'utf8'), '{ not json', 'invalid file left untouched');
+
+    await writeFile(target, '[]');
+    await assert.rejects(installGeminiConfig({home}), {code: 'invalid_host_config'});
+    await writeFile(target, JSON.stringify({mcpServers: []}));
+    await assert.rejects(installGeminiConfig({home}), {code: 'invalid_host_config'});
+    await writeFile(target, '{ not json');
+
+    await assert.rejects(
+      run(process.execPath, [BIN, 'setup', '--host', 'gemini', '--dry-run'], {env: {...process.env, HOME: home, USERPROFILE: home}}),
+      {code: 1},
+    );
+    await writeFile(target, JSON.stringify({theme: 'Default'}));
+    const cliOk = await run(process.execPath, [BIN, 'setup', '--host', 'gemini', '--dry-run'], {env: {...process.env, HOME: home, USERPROFILE: home}});
+    const out = JSON.parse(cliOk.stdout);
+    assert.equal(out.ok, true);
+    assert.equal(out.dryRun, true);
+    assert.equal(out.target, target);
+    assert.ok(out.wouldWrite.mcpServers.couriermcp);
   } finally {
     await rm(home, {recursive: true, force: true});
   }

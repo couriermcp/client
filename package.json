@@ -1,6 +1,6 @@
 {
   "name": "@couriermcp/client",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "Open-source zero-credential-custody local MCP, REST API, CLI & Web Order Helper client for CourierMCP (Hong Kong SF Express & JD Logistics).",
   "type": "module",
   "license": "MIT",
@@ -27,7 +27,8 @@
     "claude",
     "codex",
     "cursor",
-    "antigravity"
+    "antigravity",
+    "gemini"
   ],
   "engines": {
     "node": ">=22.0.0"

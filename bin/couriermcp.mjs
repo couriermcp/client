@@ -311,7 +311,7 @@ async function main() {
 
   if (cmd === 'setup') {
     const host = flags.host || 'claude';
-    const autoMerge = ['muse', 'hermes'].includes(String(host).toLowerCase());
+    const autoMerge = ['muse', 'hermes', 'gemini', 'gemini-cli'].includes(String(host).toLowerCase());
     const res = flags.write || autoMerge
       ? await installHostConfig(host, {dryRun: Boolean(flags['dry-run'])})
       : {host, snippet: buildHostSnippet(host)};
@@ -397,8 +397,8 @@ Usage:
   couriermcp login                      Browser device flow to obtain a free shop key
   couriermcp auth <sf|jd|status|renew>  Local carrier login (sf|sf.website|jd|jd.web_send|jd.portal) or status
   couriermcp doctor                     Inspect Node, Worker, printer & session readiness
-  couriermcp setup --host <host>        Print/install host config (claude|antigravity|codex|cursor|hermes|muse|grokbot|rest|desk)
-                                        (hermes/muse merge into their local config; --dry-run to preview)
+  couriermcp setup --host <host>        Print/install host config (claude|antigravity|gemini|codex|cursor|hermes|muse|grokbot|rest|desk)
+                                        (gemini/hermes/muse merge into their local config; --dry-run to preview)
   couriermcp --version                  Print client version (${CLIENT_VERSION})
   couriermcp mcp                        Run MCP 2025-06-18 over stdio
   couriermcp serve [--port N] [--allowed-host HOST]
@@ -411,7 +411,7 @@ Usage:
   couriermcp watch [--interval 3000] [--no-ws]
                                         Receive one-off link orders & phone requests (outbound only)
   couriermcp agent link|token [--label NAME] [--scopes mcp:read,mcp:draft,...]
-                                        Connect a cloud AI (Meta Muse, Claude, ChatGPT) to the remote MCP
+                                        Connect a cloud AI (Google Gemini, Meta Muse, Claude, ChatGPT) to the remote MCP
                                         (interactive terminal only; link = one-time code, token = static bearer)
   couriermcp agent list | revoke <id> | revoke-all
                                         List or revoke AI connections

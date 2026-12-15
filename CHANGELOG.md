@@ -2,6 +2,12 @@
 
 All notable changes to `@couriermcp/client` are documented in this file.
 
+## [1.2.3] - 2026-12-15
+
+### Added
+- **Google Gemini CLI auto-setup (`couriermcp setup --host gemini` / `gemini-cli`)**: safely merges `mcpServers.couriermcp` (`stdio`) into `~/.gemini/settings.json` with automatic timestamped backup, no-overwrite protection for existing entries, and fail-safe rejection of invalid JSON without touching the file.
+- **Google Gemini Web/Mobile Remote MCP documentation & CLI help**: updated CLI help (`couriermcp setup` / `couriermcp agent link`) and `README.md` alongside Antigravity (AGY) for Google Gemini Custom App OAuth 2.1 (`https://api.couriermcp.com/mcp`) and `gemini mcp add -s user`.
+
 ## [1.2.2] - 2026-12-11
 
 ### Changed

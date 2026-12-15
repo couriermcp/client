@@ -24,7 +24,7 @@ CourierMCP treats every MCP-capable AI agent and automation workflow equally:
 
 | Agent / Workflow | Local Auto-Setup | Remote MCP (`https://api.couriermcp.com/mcp`) | Shop-Owner Guide |
 |---|---|---|---|
-| **Antigravity (AGY)** | `couriermcp setup --host antigravity` | Supported | [docs/antigravity.html](https://couriermcp.com/docs/antigravity.html) |
+| **Antigravity (AGY) & Google Gemini** | `couriermcp setup --host antigravity` / `--host gemini` | Supported (AGY) / OAuth 2.1 Custom App (`gemini.google.com`) | [docs/antigravity.html](https://couriermcp.com/docs/antigravity.html) |
 | **Claude (Desktop & Mobile)** | `couriermcp setup --host claude` | OAuth 2.1 Custom Connector | [docs/claude.html](https://couriermcp.com/docs/claude.html) |
 | **OpenAI Codex & ChatGPT** | `couriermcp setup --host codex` | OAuth 2.1 Connector | [docs/codex.html](https://couriermcp.com/docs/codex.html) |
 | **Cursor IDE** | `couriermcp setup --host cursor` | Supported | [docs/cursor.html](https://couriermcp.com/docs/cursor.html) |
@@ -63,6 +63,7 @@ couriermcp doctor --json
 
 # 5. Configure your preferred AI agent(s)
 couriermcp setup --host antigravity
+couriermcp setup --host gemini
 couriermcp setup --host claude
 couriermcp setup --host codex
 couriermcp setup --host cursor
