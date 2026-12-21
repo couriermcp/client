@@ -64,8 +64,10 @@ test('repo hygiene: zero Python bytecode caches in client/src or npm pack tarbal
   assert.deepEqual(pyc, []);
 
   const raw = execFileSync('npm', ['pack', '--dry-run', '--json'], {cwd: CLIENT_ROOT, encoding: 'utf8'});
-  const [pack] = JSON.parse(raw);
-  const packedPaths = (pack?.files || []).map(f => f.path);
+  const parsed = JSON.parse(raw);
+  const packs = Array.isArray(parsed) ? parsed : Object.values(parsed || {});
+  const packedPaths = packs.flatMap(p => (p?.files || []).map(f => f.path));
+  assert.ok(packedPaths.length >= 10, 'expected packed files in npm pack output');
   const bad = packedPaths.filter(p => p.includes('__pycache__') || p.endsWith('.pyc') || p.endsWith('.DS_Store'));
   assert.deepEqual(bad, []);
 });
