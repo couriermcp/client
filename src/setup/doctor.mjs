@@ -8,6 +8,9 @@ import {CourierEngine} from '../core/engine.mjs';
 import {defaultDataDir} from '../core/paths.mjs';
 import {detectDefaultPrinter, isWslEnvironment} from '../print/spooler.mjs';
 import {defaultRunner, findExecutableOnPath, probeDeps} from './ensure-deps.mjs';
+import {evaluateUpdateState} from './update.mjs';
+
+const CLOUD_SYNC_PATH_RE = /(?:Dropbox|iCloud|Mobile Documents|OneDrive)/i;
 
 const execFileAsync = promisify(execFile);
 const WSL_POWERSHELL_FALLBACK = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe';
@@ -116,6 +119,23 @@ export async function runDoctor({
     ? probeMacKeychainSession({platform})
     : {ok: true, session: platform === 'darwin' ? 'mock' : 'non_darwin'};
 
+  const cloudSyncWarning = CLOUD_SYNC_PATH_RE.test(String(courier.dataDir || ''));
+  const update = evaluateUpdateState({
+    currentVersion: CLIENT_VERSION,
+    minClientVersion: status.worker?.min_client_version || null,
+    latestClientVersion: status.worker?.latest_client_version || null,
+  });
+  const worker = {
+    reachable: Boolean(status.worker?.reachable),
+    ...(status.worker?.version ? {version: status.worker.version} : {}),
+    ...(status.worker?.access_mode ? {accessMode: status.worker.access_mode} : {}),
+    minClientVersion: update.minClientVersion,
+    latestClientVersion: update.latestClientVersion,
+    minClientSatisfied: update.minClientSatisfied,
+    updateAvailable: update.updateAvailable,
+    ...(status.worker?.error ? {error: status.worker.error} : {}),
+  };
+
   const gaps = buildDoctorGaps({
     nodeOk,
     pythonOk: Boolean(pythonCheck.ok),
@@ -124,6 +144,18 @@ export async function runDoctor({
     wslHostPrintOk,
     printer,
   });
+  if (cloudSyncWarning) {
+    gaps.push({
+      code: 'cloud_sync_data_dir',
+      need: 'Move COURIERMCP_HOME / dataDir out of Dropbox, iCloud, or OneDrive to a local non-synced directory (default ~/.couriermcp).',
+    });
+  }
+  if (!update.minClientSatisfied) {
+    gaps.push({
+      code: 'client_upgrade_required',
+      need: `Upgrade @couriermcp/client to ${update.minClientVersion} or newer (\`couriermcp update\` or \`npm install -g @couriermcp/client@latest\`).`,
+    });
+  }
   if (platform === 'darwin' && !macosAquaSession.ok) {
     gaps.push({
       code: 'macos_background_session',
@@ -219,11 +251,17 @@ export async function runDoctor({
     ? activeActions
     : (courier._actions ? courier._actions.listActive() : []);
 
+  const ok = Boolean(nodeOk && depsReady && worker.reachable && worker.minClientSatisfied && !cloudSyncWarning);
+
   return {
+    ok,
     clientVersion: CLIENT_VERSION,
     dataDir: courier.dataDir,
+    cloudSyncWarning,
     platform,
     wsl: isWsl,
+    worker,
+    update,
     checks: {
       node22Plus: {ok: nodeOk, version: nodeVersion},
       apiKeyConfigured: {ok: Boolean(config.apiKey)},

@@ -2,7 +2,7 @@ import {createHash, createHmac, randomBytes, timingSafeEqual} from 'node:crypto'
 import {chmod, mkdir, readFile, writeFile} from 'node:fs/promises';
 import {dirname} from 'node:path';
 import {atomicWriteJson} from './config-store.mjs';
-import {withLocalLockRetry} from './locks.mjs';
+import {withLocalLock, withLocalLockRetry} from './locks.mjs';
 import {runtimePaths} from './paths.mjs';
 
 export const BATCH_REVIEW_TTL_MS = 15 * 60 * 1000;
@@ -109,6 +109,9 @@ export class BatchStore {
 
   async add(item) {
     return this.mutate(queue => {
+      if (item.reference && queue.items.some(row => row.carrier === item.carrier && row.reference === item.reference && row.state !== 'failed_before_send')) {
+        throw codeError('duplicate_batch_reference', {reference: item.reference});
+      }
       if (queue.items.filter(row => row.state === 'queued').length >= MAX_BATCH_ITEMS) throw codeError('batch_queue_full', {max: MAX_BATCH_ITEMS});
       queue.items.push(item);
       return {revision: queue.revision + 1, queuedCount: queue.items.filter(row => row.state === 'queued').length};
@@ -155,10 +158,22 @@ export class BatchStore {
 
   // --- batchReviewId ---
 
-  async issueReview({scope, queueHash: hash, printMode, itemCount, totalHkd}, {ttlMs = BATCH_REVIEW_TTL_MS} = {}) {
+  async issueReview({scope, queueHash: hash, printMode, itemCount, totalHkd, knownSubtotalHkd = null, unquotedCount = 0}, {ttlMs = BATCH_REVIEW_TTL_MS} = {}) {
     if (!PRINT_MODES.includes(printMode)) throw codeError('print_mode_invalid');
     const createdAt = this.now();
-    const payload = {kind: 'batch', scope, queueHash: hash, printMode, itemCount, totalHkd, createdAt, expiresAt: createdAt + ttlMs, nonce: randomBytes(12).toString('base64url')};
+    const payload = {
+      kind: 'batch',
+      scope,
+      queueHash: hash,
+      printMode,
+      itemCount,
+      totalHkd,
+      knownSubtotalHkd: knownSubtotalHkd ?? (totalHkd ?? 0),
+      unquotedCount,
+      createdAt,
+      expiresAt: createdAt + ttlMs,
+      nonce: randomBytes(12).toString('base64url'),
+    };
     const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
     const mac = createHmac('sha256', await hmacKey(this.paths.batchReviewKeyFile)).update(`${REVIEW_PREFIX}.${body}`).digest('base64url');
     return {batchReviewId: `${REVIEW_PREFIX}.${body}.${mac}`, payload};
@@ -212,5 +227,63 @@ export class BatchStore {
     return this.updateLedger(ledger => {
       ledger.used[payload.nonce] = {state: 'committed', at: this.now(), scope: payload.scope, result};
     });
+  }
+
+  /**
+   * Startup crash reconciliation for interrupted batches.
+   * Must be called OUTSIDE the `state` lock (takes `batch` then `state` locks cleanly).
+   * Skips silently if another process holds the live `batch` lock.
+   */
+  async recoverInterrupted(safetyStore = null) {
+    const recoveredItems = [];
+    const recoveredReviews = [];
+    try {
+      await withLocalLock(this.dataDir, 'batch', async () => {
+        await this.mutate(async queue => {
+          for (const item of queue.items) {
+            if (item.state !== 'preparing' && item.state !== 'submitting') continue;
+            let preview = null;
+            let job = null;
+            if (safetyStore) {
+              if (item.draftId) preview = await safetyStore.getPreview(item.draftId).catch(() => null);
+              if (item.reference) job = await safetyStore.getJob(item.carrier, item.reference).catch(() => null);
+            }
+            const confirmedWaybill = preview?.commitResult?.result?.waybillNo ?? preview?.commitResult?.waybillNo ?? job?.waybillNo ?? null;
+            const confirmedAppointment = preview?.commitResult?.result?.appointmentNo ?? preview?.commitResult?.appointmentNo ?? job?.appointmentNo ?? null;
+            const jobState = job?.state || preview?.status || null;
+            if (confirmedWaybill && (jobState === 'created' || jobState === 'booked' || jobState === 'committed')) {
+              item.state = 'booked';
+              item.waybillNo = confirmedWaybill;
+              item.appointmentNo = confirmedAppointment;
+              item.recoveredAt = new Date(this.now()).toISOString();
+              recoveredItems.push(item);
+            } else if (item.state === 'submitting' || jobState === 'book_uncertain' || jobState === 'submitting') {
+              item.state = 'book_uncertain';
+              item.error = 'interrupted_before_result';
+              item.recoveredAt = new Date(this.now()).toISOString();
+              recoveredItems.push(item);
+            } else {
+              item.state = 'failed_before_send';
+              item.error = 'interrupted_before_send';
+              item.recoveredAt = new Date(this.now()).toISOString();
+              recoveredItems.push(item);
+            }
+          }
+        });
+        await this.updateLedger(ledger => {
+          for (const [nonce, entry] of Object.entries(ledger.used)) {
+            if (entry.state === 'committing') {
+              entry.state = 'interrupted';
+              entry.recoveredAt = new Date(this.now()).toISOString();
+              recoveredReviews.push(nonce);
+            }
+          }
+        });
+      }, {waitMs: 0});
+    } catch (err) {
+      if (err?.code === 'lock_busy') return {skipped: true, items: [], reviews: []};
+      throw err;
+    }
+    return {skipped: false, items: recoveredItems, reviews: recoveredReviews};
   }
 }

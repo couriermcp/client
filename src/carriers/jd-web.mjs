@@ -1,5 +1,8 @@
 import {runtimePaths} from '../core/paths.mjs';
+import {HK_DISTRICT_MAP, normalizeHkDistrict} from '../core/hk-district.mjs';
 import {codeError, loadSignedWebConfig, pageCall, readAcrossRedirect, withChromeSession} from '../browser/cdp.mjs';
+
+export {HK_DISTRICT_MAP, normalizeHkDistrict};
 
 /**
  * jd.web_send: cash-prepaid and receiver-pay bookings on JD's HK/Macau web
@@ -12,34 +15,6 @@ export const WEB_CHANNEL = 'jd.web_send';
 export const APP_CHANNEL = 'jd.app';
 export const PORTAL_CHANNEL = 'jd.portal';
 const CM3_PER_M3 = 1000000;
-
-const HK_DISTRICT_MAP = Object.freeze({
-  中西: '中西區', 中西區: '中西區', 中西区: '中西區',
-  灣仔: '灣仔區', 灣仔區: '灣仔區', 湾仔: '灣仔區', 湾仔区: '灣仔區',
-  東: '東區', 東區: '東區', 东: '東區', 东区: '東區',
-  南: '南區', 南區: '南區', 南区: '南區',
-  油尖旺: '油尖旺區', 油尖旺區: '油尖旺區', 油尖旺区: '油尖旺區',
-  深水埗: '深水埗區', 深水埗區: '深水埗區', 深水埗区: '深水埗區',
-  九龍城: '九龍城區', 九龍城區: '九龍城區', 九龙城: '九龍城區', 九龙城区: '九龍城區',
-  黃大仙: '黃大仙區', 黃大仙區: '黃大仙區', 黄大仙: '黃大仙區', 黄大仙区: '黃大仙區',
-  觀塘: '觀塘區', 觀塘區: '觀塘區', 观塘: '觀塘區', 观塘区: '觀塘區',
-  荃灣: '荃灣區', 荃灣區: '荃灣區', 荃湾: '荃灣區', 荃湾区: '荃灣區',
-  屯門: '屯門區', 屯門區: '屯門區', 屯门: '屯門區', 屯门区: '屯門區',
-  元朗: '元朗區', 元朗區: '元朗區', 元朗区: '元朗區',
-  北: '北區', 北區: '北區', 北区: '北區',
-  大埔: '大埔區', 大埔區: '大埔區', 大埔区: '大埔區',
-  西貢: '西貢區', 西貢區: '西貢區', 西贡: '西貢區', 西贡区: '西貢區',
-  沙田: '沙田區', 沙田區: '沙田區', 沙田区: '沙田區',
-  葵青: '葵青區', 葵青區: '葵青區', 葵青区: '葵青區',
-  離島: '離島區', 離島區: '離島區', 离岛: '離島區', 离岛区: '離島區',
-});
-
-export function normalizeHkDistrict(raw) {
-  if (!raw) return null;
-  const trimmed = String(raw).trim();
-  if (!trimmed) return null;
-  return HK_DISTRICT_MAP[trimmed] || trimmed;
-}
 
 // Client payMethod -> JD pay mode. 'sender' on JD means 寄付月結 (monthly).
 export function normalizeJdPayMethod(value) {

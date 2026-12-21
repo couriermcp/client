@@ -589,6 +589,14 @@ export class RemoteMcpHost {
       const weightGrams = Number.isInteger(item?.weightGrams) ? item.weightGrams : product?.weightGrams;
       return {name, qty, ...(Number.isInteger(weightGrams) && weightGrams >= 1 && weightGrams <= 70000 ? {weightGrams} : {}), ...(product?.sku ? {sku: String(product.sku).slice(0, 40)} : {})};
     });
+    const effectiveCarrier = carrier === 'default' ? (config.defaultCarrier || 'sf') : carrier;
+    const effectivePay = payMethod || (effectiveCarrier === 'jd' ? (config.jd?.defaultPayMethod || 'sender') : 'sender');
+    if (effectiveCarrier === 'jd' && (effectivePay === 'receiver' || effectivePay === 'cash')) {
+      const totalGrams = items.reduce((sum, item) => sum + (item.weightGrams || 0) * item.qty, 0);
+      if (totalGrams <= 0) {
+        throw codeError('validation_error', 'JD receiver-pay / cash order links require at least one item with weightGrams (e.g. 500).');
+      }
+    }
     const secret = randomId22();
     const link = {
       linkId: await computeLinkId(secret), kid: watcher.keys.kid, expiresAt: Date.now() + hours * 3600000,
@@ -646,14 +654,21 @@ export class RemoteMcpHost {
     }
     if (typeof waybillNo !== 'string' || !WAYBILL_RE.test(waybillNo)) return toolError('invalid_waybill', 'waybillNo must be 10-20 upper-case letters or digits.');
     const {commits} = await this.readState();
-    const owned = Object.entries(commits).find(([, entry]) => entry.waybillNo === waybillNo && entry.state === 'booked');
-    if (owned) return this.printShipment({draftId: owned[0]}, {...ctx, agentId: owned[1].agentId});
+    const ownedCommit = Object.entries(commits).find(([, entry]) => entry.agentId === ctx.agentId && entry.waybillNo === waybillNo && entry.state === 'booked');
+    if (ownedCommit) return this.printShipment({draftId: ownedCommit[0]}, ctx);
+    const owned = await this.ownedBooking(waybillNo, ctx.agentId);
+    if (!owned) return toolError('not_found', 'No booking from this connection has that waybill number.');
     const journal = await new PrintJournal(this.dataDir).get(waybillNo);
     if (journal) return toolResult({waybillNo, print: {state: journal.state}});
-    const local = await this.engine.safety.findJobByWaybill(waybillNo);
-    if (!local) return toolError('not_found', 'No booking on the shop computer has that waybill number.');
     if (!(await this.watcher.printerReady())) return toolResult({waybillNo, print: {state: 'not_printed', reason: 'printer_not_ready'}});
-    this.watcher.enqueue(`print:${waybillNo}`, () => this.watcher.printWaybill({carrier: local.carrier, waybillNo, appointmentNo: local.appointmentNo || null, reference: local.reference}));
+    this.watcher.enqueue(`print:${waybillNo}`, () => this.watcher.printWaybill({
+      carrier: owned.carrier,
+      waybillNo,
+      appointmentNo: owned.appointmentNo || null,
+      items: owned.items || [],
+      recipient: owned.recipient || null,
+      reference: owned.reference || null,
+    }));
     return toolResult({waybillNo, print: {state: 'queued'}});
   }
 }

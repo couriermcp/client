@@ -1,13 +1,23 @@
-import {createHash, verify as cryptoVerify} from 'node:crypto';
+import {createHash, createHmac, verify as cryptoVerify} from 'node:crypto';
 import {CLIENT_CAPABILITIES, CLIENT_VERSION} from './config-store.mjs';
 import {assertCleanWorkerEgress} from './egress-guard.mjs';
 
+// Deterministic per-carrier shop fingerprint derived from apiKey so multiple
+// workstations in the same shop emit the exact same hash per carrier slot.
 export function computeShopFingerprint(config) {
   const sfId = String(config?.sf?.monthlyAccount || '').trim();
   const jdId = String(config?.jd?.monthlyAccount || '').trim();
-  const salt = String(config?.shopSalt || 'default');
   if (!sfId && !jdId) return '';
-  return createHash('sha256').update(`${salt}|sf:${sfId}|jd:${jdId}`).digest('hex').slice(0, 32);
+  const hmacKey = String(config?.apiKey || config?.shopSalt || 'default');
+  const hashSlot = (carrier, id) => (
+    config?.apiKey
+      ? createHmac('sha256', hmacKey).update(`${carrier}:${id}`).digest('hex').slice(0, 16)
+      : createHash('sha256').update(`${hmacKey}|${carrier}:${id}`).digest('hex').slice(0, 16)
+  );
+  const parts = [];
+  if (sfId) parts.push(`sf:${hashSlot('sf', sfId)}`);
+  if (jdId) parts.push(`jd:${hashSlot('jd', jdId)}`);
+  return parts.join(',');
 }
 
 /**
@@ -34,6 +44,8 @@ export class WorkerClient {
     this.fetchImpl = fetchImpl;
     this.lastNotice = null;
     this.lastPlan = null;
+    this.lastMinClient = null;
+    this.lastLatestClient = null;
   }
 
   baseUrl() {
@@ -71,8 +83,11 @@ export class WorkerClient {
     const notice = res.headers?.get?.('x-couriermcp-notice') || null;
     const plan = res.headers?.get?.('x-couriermcp-plan') || null;
     const minClient = res.headers?.get?.('x-couriermcp-min-client') || null;
+    const latestClient = res.headers?.get?.('x-couriermcp-latest-client') || null;
     if (notice) this.lastNotice = notice;
     if (plan) this.lastPlan = plan;
+    if (minClient) this.lastMinClient = minClient;
+    if (latestClient) this.lastLatestClient = latestClient;
 
     const text = await res.text();
     let payload = null;
@@ -90,7 +105,9 @@ export class WorkerClient {
       err.upgradeUrl = errInfo.upgradeUrl || null;
       err.manageUrl = errInfo.manageUrl || null;
       err.retryable = Boolean(errInfo.retryable);
-      err.minClient = minClient;
+      err.minClient = errInfo.minClient || minClient;
+      err.latestClient = errInfo.latestClient || latestClient;
+      err.updateCommand = errInfo.updateCommand || null;
       err.notice = notice;
       throw err;
     }
@@ -100,6 +117,7 @@ export class WorkerClient {
       notice,
       plan,
       minClient,
+      latestClient,
       data: payload,
     };
   }

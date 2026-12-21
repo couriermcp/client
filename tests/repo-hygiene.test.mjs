@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {readdirSync, readFileSync, statSync} from 'node:fs';
 import {dirname, join, relative, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -53,4 +54,18 @@ test('repo hygiene: zero reversing references, carrier secrets, or worker import
     }
   }
   assert.deepEqual(violations, []);
+});
+
+test('repo hygiene: zero Python bytecode caches in client/src or npm pack tarball', () => {
+  const srcFiles = walk(join(CLIENT_ROOT, 'src'));
+  const pyc = srcFiles
+    .map(f => relative(CLIENT_ROOT, f))
+    .filter(rel => rel.includes('__pycache__') || rel.endsWith('.pyc') || rel.endsWith('.DS_Store'));
+  assert.deepEqual(pyc, []);
+
+  const raw = execFileSync('npm', ['pack', '--dry-run', '--json'], {cwd: CLIENT_ROOT, encoding: 'utf8'});
+  const [pack] = JSON.parse(raw);
+  const packedPaths = (pack?.files || []).map(f => f.path);
+  const bad = packedPaths.filter(p => p.includes('__pycache__') || p.endsWith('.pyc') || p.endsWith('.DS_Store'));
+  assert.deepEqual(bad, []);
 });

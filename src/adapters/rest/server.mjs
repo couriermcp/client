@@ -66,13 +66,17 @@ export function openApiSpec(port = 3781) {
     security: [{bearerAuth: []}],
     paths: {
       '/health': {get: {summary: 'Basic local server health'}},
-      '/api/v1/status': {get: {summary: 'Health, approvalMode & session expiry status'}},
+      '/api/v1/status': {get: {summary: 'Health, approvalMode, update state & session expiry status'}},
       '/api/v1/address/resolve-hk': {post: {summary: 'Resolve Hong Kong 18-district'}},
       '/api/v1/shipments/draft': {post: {summary: 'Create single-use shipment draft preview'}},
       '/api/v1/shipments/commit': {post: {summary: 'Commit a draftId to book shipment'}},
       '/api/v1/shipments/track': {post: {summary: 'Track waybill, events, order or list'}},
+      '/api/v1/shipments/{waybill}/track': {get: {summary: 'Track a specific waybill by path parameter'}},
       '/api/v1/shipments/cancel/preview': {post: {summary: 'Create single-use cancel preview'}},
       '/api/v1/shipments/cancel/commit': {post: {summary: 'Commit cancelPreviewId and verify'}},
+      '/api/v1/shipments/label/preview': {post: {summary: 'Render half-page A4 waybill + packing slip preview'}},
+      '/api/v1/shipments/label/print': {post: {summary: 'Spool a previewed half-page A4 sheet by printPreviewId'}},
+      '/api/v1/shipments/{waybill}/print': {post: {summary: 'Preview and spool half-page A4 waybill + packing slip for a waybill'}},
       '/mcp': {
         post: {summary: 'Loopback Streamable HTTP MCP 2025-06-18 / 2025-03-26 endpoint'},
         delete: {summary: 'Terminate an active MCP session by Mcp-Session-Id'},
@@ -396,6 +400,60 @@ export async function startLocalApiServer({
         const body = await readJsonBody(req, REST_MAX_BODY_BYTES);
         res.writeHead(200);
         res.end(JSON.stringify({ok: true, ...(await engine.commitCancel(body))}));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/v1/shipments/label/preview') {
+        const body = await readJsonBody(req, REST_MAX_BODY_BYTES);
+        res.writeHead(200);
+        res.end(JSON.stringify({ok: true, result: await engine.labelPreview(body)}));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/v1/shipments/label/print') {
+        const body = await readJsonBody(req, REST_MAX_BODY_BYTES);
+        res.writeHead(200);
+        res.end(JSON.stringify({ok: true, result: await engine.labelPrint(body)}));
+        return;
+      }
+
+      const trackMatch = req.method === 'GET' ? /^\/api\/v1\/shipments\/([A-Za-z0-9]{10,20})\/track$/.exec(url.pathname) : null;
+      if (trackMatch) {
+        const waybillNo = trackMatch[1].toUpperCase();
+        const carrier = url.searchParams.get('carrier') || (waybillNo.startsWith('JD') ? 'jd' : 'sf');
+        const out = typeof engine.shipmentTrack === 'function'
+          ? await engine.shipmentTrack({carrier, waybillNo})
+          : await engine.trackShipment({carrier, waybillNo});
+        res.writeHead(200);
+        res.end(JSON.stringify({ok: true, ...out}));
+        return;
+      }
+
+      const printMatch = req.method === 'POST' ? /^\/api\/v1\/shipments\/([A-Za-z0-9]{10,20})\/print$/.exec(url.pathname) : null;
+      if (printMatch) {
+        const waybillNo = printMatch[1].toUpperCase();
+        const body = await readJsonBody(req, REST_MAX_BODY_BYTES);
+        const carrier = body.carrier || (waybillNo.startsWith('JD') ? 'jd' : 'sf');
+        const items = Array.isArray(body.items) ? body.items : Array.isArray(body.packingItems) ? body.packingItems : [];
+        const preview = await engine.labelPreview({
+          carrier,
+          waybillNo,
+          items,
+          ...(body.packingListText != null ? {packingListText: body.packingListText} : {}),
+          ...(body.recipient ? {recipient: body.recipient} : {}),
+          ...(body.remark ? {remark: body.remark} : {}),
+          includeThumbnail: false,
+        });
+        if (body.previewOnly === true) {
+          res.writeHead(200);
+          res.end(JSON.stringify({ok: true, result: preview}));
+          return;
+        }
+        const printed = await engine.labelPrint({
+          printPreviewId: preview.printPreviewId,
+          acknowledgeTruncatedLines: body.acknowledgeTruncatedLines ?? null,
+          allowReprint: Boolean(body.allowReprint),
+        });
+        res.writeHead(200);
+        res.end(JSON.stringify({ok: true, result: printed}));
         return;
       }
 

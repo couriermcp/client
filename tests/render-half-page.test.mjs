@@ -14,14 +14,15 @@ const execFileAsync = promisify(execFile);
 const VECTORS = fileURLToPath(new URL('./fixtures/qrcode-1.5.4-vectors.json', import.meta.url));
 const SF = 'SF1688000001';
 
+const PY_ENV = {...process.env, PYTHONDONTWRITEBYTECODE: '1'};
 const render = async args => {
   const py = await resolvePython();
-  const {stdout} = await execFileAsync(py, [RENDER_SCRIPT, ...args], {maxBuffer: 8 * 1024 * 1024});
+  const {stdout} = await execFileAsync(py, [RENDER_SCRIPT, ...args], {maxBuffer: 8 * 1024 * 1024, env: PY_ENV});
   return JSON.parse(stdout);
 };
 const refusal = async args => {
   const py = await resolvePython();
-  return execFileAsync(py, [RENDER_SCRIPT, ...args]).then(
+  return execFileAsync(py, [RENDER_SCRIPT, ...args], {env: PY_ENV}).then(
     () => assert.fail('expected a refusal'),
     err => ({exit: err.code, code: String(err.stderr || '').trim().split('\n').pop()}),
   );
@@ -43,7 +44,7 @@ test('QR: every qrcode@1.5.4 vector matches version, mask and module bits', asyn
     'print(json.dumps(out))',
   ].join('\n');
   const py = await resolvePython();
-  const {stdout} = await execFileAsync(py, ['-c', script], {maxBuffer: 16 * 1024 * 1024});
+  const {stdout} = await execFileAsync(py, ['-B', '-c', script], {maxBuffer: 16 * 1024 * 1024, env: PY_ENV});
   const got = JSON.parse(stdout);
   vectors.forEach((vector, index) => {
     assert.deepEqual(

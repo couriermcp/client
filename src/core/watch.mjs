@@ -1,6 +1,6 @@
 import {mkdir, readFile, readdir} from 'node:fs/promises';
 import {join} from 'node:path';
-import {atomicWriteJson} from './config-store.mjs';
+import {CLIENT_VERSION, atomicWriteJson} from './config-store.mjs';
 import {
   E2eeKeyStore, decryptBox, decryptCustomerOrder, derivePhoneKeys, encryptBox, fromB64u, importAesKey,
   importHmacKey, importPrivateKey, newPhoneCredentials, rotateStatusKey, rpcAad, statusAad, verifyLinkMac,
@@ -8,11 +8,15 @@ import {
 } from './e2ee.mjs';
 import {quoteAmountHkd} from './engine.mjs';
 import {assertCleanWorkerEgress, egressBlockedResult} from './egress-guard.mjs';
+import {normalizeHkDistrict} from './hk-district.mjs';
 import {acquireRefreshedLock, withLocalLock, withLocalLockRetry} from './locks.mjs';
 import {runtimePaths} from './paths.mjs';
+import {purgeLocalPii} from './privacy.mjs';
 import {MCP_CAP, RemoteMcpHost, toolError} from './remote-mcp.mjs';
+import {resolveJdBookChannel} from '../carriers/jd-web.mjs';
 import {PrintJournal} from '../print/paper-guard.mjs';
 import {createHalfPagePrinter} from '../print/pipeline.mjs';
+import {evaluateUpdateState} from '../setup/update.mjs';
 
 export const RPC_MAX_SKEW_MS = 120 * 1000;
 const SEEN_RPC_MS = 10 * 60 * 1000;
@@ -21,6 +25,9 @@ const PING_MS = 25 * 1000;
 const PONG_TIMEOUT_MS = 60 * 1000;
 // With a healthy socket the HTTP poll is only a safety backstop: 48 polls/day instead of 1,440.
 const WS_CATCH_UP_MS = 30 * 60 * 1000;
+const UPGRADE_RECHECK_MS = 60 * 60 * 1000;
+const SF_RENEW_COOLDOWN_MS = 10 * 60 * 1000;
+const PRIVACY_PURGE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const LOCAL_MAINTENANCE_MS = 60 * 1000;
 const LINK_ID_RE = /^[A-Za-z0-9_-]{22}$/;
 const CALL_ID_RE = /^[A-Za-z0-9_-]{22}$/;
@@ -47,7 +54,7 @@ export function validateCustomerPayload(payload) {
   return {
     name: payload.name.trim(),
     phone: payload.phone,
-    district: payload.district.trim(),
+    district: normalizeHkDistrict(payload.district.trim()) || payload.district.trim(),
     address: payload.address.trim(),
     remark: payload.remark ? payload.remark.trim() : '',
     submittedAt: Number.isFinite(payload.submittedAt) ? payload.submittedAt : null,
@@ -71,9 +78,21 @@ export function evaluateAutoGate({config, job, keys, quote, sessionActive, print
   return {ok: reasons.length === 0, reasons};
 }
 
-export function carrierSessionActive(sessions, carrier) {
+export function carrierSessionActive(sessions, carrier, {payMethod = null} = {}) {
   if (carrier === 'sf') return sessions?.sf?.website?.state === 'active';
-  if (carrier === 'jd') return sessions?.jd?.app?.state === 'active';
+  if (carrier === 'jd') {
+    if (payMethod != null) {
+      try {
+        const channel = resolveJdBookChannel({payMethod});
+        return channel === 'web'
+          ? sessions?.jd?.web_send?.state === 'active'
+          : sessions?.jd?.app?.state === 'active';
+      } catch {
+        return false;
+      }
+    }
+    return sessions?.jd?.app?.state === 'active';
+  }
   return false;
 }
 
@@ -81,7 +100,12 @@ export function carrierStatusView(sessions) {
   const expiry = value => (value ? Date.parse(value) || null : null);
   return {
     sf: {active: carrierSessionActive(sessions, 'sf'), expiresAt: expiry(sessions?.sf?.website?.session_expires_at)},
-    jd: {active: carrierSessionActive(sessions, 'jd'), expiresAt: expiry(sessions?.jd?.app?.session_expires_at)},
+    jd: {
+      active: carrierSessionActive(sessions, 'jd'),
+      webActive: sessions?.jd?.web_send?.state === 'active',
+      expiresAt: expiry(sessions?.jd?.app?.session_expires_at),
+      webExpiresAt: expiry(sessions?.jd?.web_send?.session_expires_at),
+    },
   };
 }
 
@@ -113,6 +137,7 @@ export class RelayWatcher {
     dataDir, engine, printer = null, WebSocketImpl = globalThis.WebSocket, logger = () => {},
     now = () => Date.now(), intervalMs = 3000, catchUpMs = WS_CATCH_UP_MS, useWebSocket = true,
     localMaintenanceMs = LOCAL_MAINTENANCE_MS, pingMs = PING_MS, pongTimeoutMs = PONG_TIMEOUT_MS, reconnectBaseMs = 1000,
+    replaceKey = false,
   }) {
     this.dataDir = dataDir;
     this.engine = engine;
@@ -128,7 +153,13 @@ export class RelayWatcher {
     this.pingMs = pingMs;
     this.pongTimeoutMs = pongTimeoutMs;
     this.reconnectBaseMs = reconnectBaseMs;
+    this.replaceKeyPending = Boolean(replaceKey);
     this.lastWsActivityAt = 0;
+    this.lastSfRenewAttemptAt = 0;
+    this.lastPrivacyPurgeAt = 0;
+    this.lastUpdateNoticeAt = 0;
+    this.upgradeBlocked = false;
+    this.workerVersionPolicy = {minClientVersion: null, latestClientVersion: null};
     this.pingTimer = null;
     this.loopTimer = null;
     this.looping = false;
@@ -218,20 +249,37 @@ export class RelayWatcher {
       return;
     }
     this.looping = true;
-    this.loopRun = (async () => {
-      await this.pollOnce();
-      await this.flushStatuses();
-      await this.retryBlocked();
-      if (!this.ws && this.keys.rid) await this.connectSocket();
-    })();
+      this.loopRun = (async () => {
+        await this.pollOnce();
+        await this.flushStatuses();
+        await this.retryBlocked();
+        if (!this.ws && this.keys.rid && !this.upgradeBlocked) await this.connectSocket();
+      })();
     try {
       await this.loopRun;
     } catch (err) {
-      this.log('poll_failed', {code: err.code});
+      if (err?.code === 'client_upgrade_required') {
+        this.recordVersionPolicy({minClientVersion: err.minClient, latestClientVersion: err.latestClient});
+        this.upgradeBlocked = true;
+        this.log('client_upgrade_required', {
+          currentVersion: CLIENT_VERSION,
+          minClient: err.minClient,
+          latestClient: err.latestClient,
+          command: 'couriermcp update',
+        });
+      } else if (err?.code === 'pc_key_mismatch') {
+        this.log('pc_key_mismatch', {
+          hint: 'Another computer key is registered for this shop. If replacing a previous PC, run `couriermcp watch --replace-key` (warning: this revokes all paired phones and remote AI connections and may require waiting 60s if the old PC just stopped).',
+        });
+      } else {
+        this.log('poll_failed', {code: err.code});
+      }
     } finally {
       this.looping = false;
     }
-    if (this.loopPending) {
+    if (this.upgradeBlocked) {
+      this.scheduleLoop(UPGRADE_RECHECK_MS);
+    } else if (this.loopPending) {
       this.loopPending = false;
       this.scheduleLoop(0);
     } else {
@@ -240,15 +288,21 @@ export class RelayWatcher {
   }
 
   // Local-only upkeep between backstop polls: never calls /v1/relay/poll. Without
-  // a ready socket the HTTP loop already does this every intervalMs.
+  // a ready socket the HTTP loop already flushes/retries every intervalMs, while
+  // daily local PII retention purging runs regardless of WS vs HTTP-only mode.
   async maintain() {
     if (this.stopped) return;
-    if (this.wsReady && !this.maintaining && !this.looping) {
+    if (!this.maintaining && !this.looping) {
       this.maintaining = true;
       this.maintenanceRun = (async () => {
-        if (await this.hasPendingLocalWork()) {
+        if (this.wsReady && await this.hasPendingLocalWork()) {
           await this.flushStatuses();
           await this.retryBlocked();
+        }
+        if (this.now() - this.lastPrivacyPurgeAt >= PRIVACY_PURGE_INTERVAL_MS) {
+          this.lastPrivacyPurgeAt = this.now();
+          const config = await this.engine.getConfig();
+          await purgeLocalPii(this.dataDir, {days: config.retentionDays ?? 30, now: this.now()}).catch(() => {});
         }
       })();
       try {
@@ -279,14 +333,48 @@ export class RelayWatcher {
     return this.engine.workerClient();
   }
 
+  recordVersionPolicy({minClientVersion = null, latestClientVersion = null} = {}) {
+    if (minClientVersion) this.workerVersionPolicy.minClientVersion = minClientVersion;
+    if (latestClientVersion) this.workerVersionPolicy.latestClientVersion = latestClientVersion;
+    const state = this.updateState();
+    if (state.updateAvailable && this.now() - this.lastUpdateNoticeAt >= PRIVACY_PURGE_INTERVAL_MS) {
+      this.lastUpdateNoticeAt = this.now();
+      this.log('client_update_available', {
+        currentVersion: state.currentVersion,
+        latestClientVersion: state.latestClientVersion,
+        minClientVersion: state.minClientVersion,
+        command: state.command,
+      });
+    }
+  }
+
+  updateState() {
+    return evaluateUpdateState({
+      currentVersion: CLIENT_VERSION,
+      minClientVersion: this.workerVersionPolicy.minClientVersion,
+      latestClientVersion: this.workerVersionPolicy.latestClientVersion,
+    });
+  }
+
   async pcBody() {
     const config = await this.engine.getConfig();
-    return {pcInstanceId: this.keys.pcInstanceId, pc: {kid: this.keys.kid, publicKeyJwk: this.keys.publicKeyJwk, shopName: config.shopName || ''}, caps: [MCP_CAP]};
+    return {
+      pcInstanceId: this.keys.pcInstanceId,
+      pc: {
+        kid: this.keys.kid,
+        publicKeyJwk: this.keys.publicKeyJwk,
+        shopName: config.shopName || '',
+        ...(this.replaceKeyPending ? {replaceKey: true} : {}),
+      },
+      caps: [MCP_CAP],
+      clientVersion: CLIENT_VERSION,
+    };
   }
 
   async post(path, body) {
     const wc = await this.worker();
-    const {data} = await wc.post(path, {v: 1, ...body});
+    const {data, minClient, latestClient} = await wc.post(path, {v: 1, ...body});
+    if (minClient || latestClient) this.recordVersionPolicy({minClientVersion: minClient, latestClientVersion: latestClient});
     return data;
   }
 
@@ -306,6 +394,14 @@ export class RelayWatcher {
 
   async pollOnce() {
     const data = await this.post('/v1/relay/poll', {...(await this.pcBody()), waitMs: 0, maxOrders: 10});
+    this.upgradeBlocked = false;
+    if (data.pcKeyStatus === 'replaced') {
+      this.replaceKeyPending = false;
+      this.log('pc_key_replaced', {note: 'Previously paired phones and remote AI connections were revoked; pair them again.'});
+    }
+    if (data.minClientVersion || data.latestClientVersion) {
+      this.recordVersionPolicy({minClientVersion: data.minClientVersion, latestClientVersion: data.latestClientVersion});
+    }
     await this.rememberRid(data.rid);
     await this.handleWork(data);
     return data;
@@ -319,6 +415,7 @@ export class RelayWatcher {
       if (err.code !== 'lock_busy') throw err;
       this.log('recover_deferred', {reason: 'state_lock_busy'});
     }
+    await this.engine.batch?.recoverInterrupted?.(this.engine.safety).catch(err => this.log('batch_recover_failed', {code: err.code}));
     await withLocalLockRetry(this.dataDir, 'printer', () => new PrintJournal(this.dataDir).recover()).catch(err => this.log('print_recover_failed', {code: err.code}));
     await this.remote.recover();
     for (const job of await this.listInbox()) {
@@ -491,11 +588,34 @@ export class RelayWatcher {
     }
   }
 
+  jobPayMethod(job, config) {
+    return job?.link?.payMethod || (job?.carrier === 'sf' ? config?.sf?.defaultPayWay : config?.jd?.defaultPayMethod) || 'sender';
+  }
+
   async retryBlocked() {
-    const sessions = await this.engine.sessions.assessStatus();
-    for (const job of await this.listInbox()) {
-      if (job.state === 'blocked_session' && carrierSessionActive(sessions, job.carrier)) {
-        this.enqueue(job.linkId, () => this.process(job.linkId));
+    const config = await this.engine.getConfig();
+    const inbox = await this.listInbox();
+    const blocked = inbox.filter(job => job.state === 'blocked_session');
+    if (!blocked.length) return;
+    let sessions = await this.engine.sessions.assessStatus();
+    if (
+      blocked.some(job => job.carrier === 'sf')
+      && !carrierSessionActive(sessions, 'sf')
+      && typeof this.engine.ensureSfWebsiteSession === 'function'
+      && this.now() - this.lastSfRenewAttemptAt >= SF_RENEW_COOLDOWN_MS
+    ) {
+      this.lastSfRenewAttemptAt = this.now();
+      await this.engine.ensureSfWebsiteSession().catch(() => null);
+      sessions = await this.engine.sessions.assessStatus();
+    }
+    for (const job of blocked) {
+      try {
+        const payMethod = this.jobPayMethod(job, config);
+        if (carrierSessionActive(sessions, job.carrier, {payMethod})) {
+          this.enqueue(job.linkId, () => this.process(job.linkId));
+        }
+      } catch (err) {
+        this.log('retry_blocked_error', {linkId: job.linkId, code: err?.code});
       }
     }
   }
@@ -542,15 +662,19 @@ export class RelayWatcher {
 
   /** Drafts a fresh preview; returns null when the job was parked (blocked, busy or failed). */
   async draft(job, config) {
+    const payMethod = this.jobPayMethod(job, config);
     let sessions = await this.engine.sessions.assessStatus();
-    let sessionActive = carrierSessionActive(sessions, job.carrier);
+    let sessionActive = carrierSessionActive(sessions, job.carrier, {payMethod});
     if (!sessionActive && job.carrier === 'sf' && typeof this.engine.ensureSfWebsiteSession === 'function') {
       await this.engine.ensureSfWebsiteSession().catch(() => null);
       sessions = await this.engine.sessions.assessStatus();
-      sessionActive = carrierSessionActive(sessions, job.carrier);
+      sessionActive = carrierSessionActive(sessions, job.carrier, {payMethod});
     }
     if (!sessionActive) {
-      await this.setState(job, 'blocked_session', {note: job.carrier === 'jd' ? '請喺電腦重新登入京東' : '請喺電腦重新登入順豐'});
+      const note = job.carrier === 'jd'
+        ? (payMethod === 'receiver' || payMethod === 'cash' ? '請喺電腦重新登入京東網頁寄件 (jd.web_send)' : '請喺電腦重新登入京東')
+        : '請喺電腦重新登入順豐';
+      await this.setState(job, 'blocked_session', {note});
       return null;
     }
     const payload = validateCustomerPayload(await this.decryptOrder(job));
@@ -605,19 +729,30 @@ export class RelayWatcher {
 
   async commitAndPrint(job, draft, {auto, via = 'phone'}) {
     const config = await this.engine.getConfig();
+    let reservedCounter = null;
+    const reservedHkd = job.quoteHkd || 0;
     if (!auto) {
       const remote = via === 'remote';
+      const counter = remote ? 'remote_mcp' : 'phone_approve';
       try {
         await this.engine.safety.checkAndRecordAutoCommit({
-          estimatedHkd: job.quoteHkd || 0,
+          estimatedHkd: reservedHkd,
           autoLimits: remote ? config.remoteLimits : config.phoneApproveLimits,
-          counter: remote ? 'remote_mcp' : 'phone_approve',
+          counter,
         });
+        reservedCounter = counter;
       } catch (err) {
         await this.setState(job, 'awaiting_confirmation', {error: err.code});
         return;
       }
     }
+    const releaseQuota = async () => {
+      if (reservedCounter) {
+        const counter = reservedCounter;
+        reservedCounter = null;
+        await this.engine.safety.releaseAutoCommit({estimatedHkd: reservedHkd, counter}).catch(() => {});
+      }
+    };
     const previous = job.state;
     job.state = 'booking';
     await this.saveJob(job);
@@ -626,6 +761,7 @@ export class RelayWatcher {
       ({result} = await this.engine.commitShipment({draftId: draft.draftId, auto}));
     } catch (err) {
       if (err.code === 'lock_busy') {
+        await releaseQuota();
         job.state = previous;
         await this.saveJob(job);
         if (auto) this.retryLater(job.linkId, () => this.process(job.linkId));
@@ -633,13 +769,16 @@ export class RelayWatcher {
         return;
       }
       if (['approval_required', 'auto_limit_exceeded', 'preview_already_used', 'preview_expired'].includes(err.code)) {
+        await releaseQuota();
         await this.setState(job, 'awaiting_confirmation', {error: err.code});
         return;
       }
+      if (!err.carrierContacted) await releaseQuota();
       await this.setState(job, err.carrierContacted ? 'book_uncertain' : 'failed_safe', {error: err.code || 'commit_failed'});
       return;
     }
     if (result?.state === 'book_rejected') {
+      await releaseQuota();
       await this.setState(job, 'failed_safe', {error: result.reason || result.message || 'book_rejected'});
       return;
     }
@@ -798,6 +937,8 @@ export class RelayWatcher {
         kid: this.keys.kid,
         shopName: config.shopName || '',
         statusKey: this.keys.statusKey,
+        clientVersion: CLIENT_VERSION,
+        update: this.updateState(),
       };
     }
     if (op === 'catalog.save') return {catalog: await this.engine.products.save({baseRev: args.baseRev, items: args.items})};
@@ -901,6 +1042,14 @@ export class RelayWatcher {
       if (msg.type === 'hello.ok') {
         this.wsReady = true;
         this.wsBackoff = 0;
+        this.upgradeBlocked = false;
+        if (msg.pcKeyStatus === 'replaced') {
+          this.replaceKeyPending = false;
+          this.log('pc_key_replaced', {note: 'Previously paired phones and remote AI connections were revoked; pair them again.'});
+        }
+        if (msg.minClientVersion || msg.latestClientVersion) {
+          this.recordVersionPolicy({minClientVersion: msg.minClientVersion, latestClientVersion: msg.latestClientVersion});
+        }
         clearInterval(this.pingTimer);
         // A half-open socket never fires onclose, so a missing pong is treated as a drop.
         this.pingTimer = setInterval(() => {
@@ -928,10 +1077,34 @@ export class RelayWatcher {
       } else if (msg.type === 'mcp_reply.result') {
         if (msg.delivered === false) this.log('mcp_reply_late', {callId: msg.callId});
       } else if (msg.type === 'error') {
-        this.log('ws_error', {code: msg.error?.code});
+        if (msg.error?.code === 'client_upgrade_required') {
+          this.upgradeBlocked = true;
+          this.recordVersionPolicy({minClientVersion: msg.error.minClient, latestClientVersion: msg.error.latestClient});
+          this.log('client_upgrade_required', {
+            currentVersion: CLIENT_VERSION,
+            minClient: msg.error.minClient,
+            latestClient: msg.error.latestClient,
+            command: 'couriermcp update',
+          });
+        } else {
+          this.log('ws_error', {code: msg.error?.code});
+        }
       }
     };
-    ws.onclose = handleClose;
+    ws.onclose = event => {
+      if (event?.code === 4002 || this.upgradeBlocked) {
+        this.upgradeBlocked = true;
+        clearInterval(this.pingTimer);
+        this.pingTimer = null;
+        if (this.ws === ws) {
+          this.wsReady = false;
+          this.ws = null;
+        }
+        if (!this.stopped) this.scheduleLoop(UPGRADE_RECHECK_MS);
+        return;
+      }
+      handleClose();
+    };
     ws.onerror = () => {};
   }
 }

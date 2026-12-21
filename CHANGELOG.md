@@ -2,6 +2,36 @@
 
 All notable changes to `@couriermcp/client` are documented in this file.
 
+## [1.3.0] - 2026-12-22
+
+### Added
+- **Version Discovery & Safe Client Updater (`couriermcp update`)**:
+  - Client advertises `clientVersion` on Relay WebSocket `hello` and HTTP polls, reads Worker version policy (`min_client_version` / `latest_client_version`), and surfaces clear update notices in `couriermcp doctor`, `couriermcp status`, `couriermcp watch`, and the paired phone console (`send.html`).
+  - New `couriermcp update [--check] [--to X.Y.Z] [--force]` verifies exact release semver, refuses implicit downgrades, blocks updates while local booking/batch/print locks are active, and validates the installed binary on `PATH`.
+- **Always-On Background Service Installer (`couriermcp service`) & `watch` Templates**:
+  - Added `service/macos/com.couriermcp.watch.plist` and `service/linux/couriermcp-watch.service` alongside existing `serve` templates so mobile one-off links and Remote MCP stay online across reboots.
+  - Added `couriermcp service install|status|uninstall [--target watch|serve|both] [--dry-run] [--force]` with XML/systemd escaping and overwrite protection.
+- **Complete `/desk` Web Order Helper**:
+  - Editable parsed order cards (name, phone, district, address, weight, cargo, remark) with JD cash support, live quote readout, explicit human confirmation button (`POST /desk/commit`, restricted strictly to `desk_chat` drafts), full-resolution `2970×2100` half-page A4 sheet preview & driver-free browser printing (`GET /desk/label-sheet/:id` with `@page { size: A4 landscape; margin: 0 }`), and optional local CUPS/WSL2 spooling (`POST /desk/label-print`).
+  - Hardened `/desk` request body handling with a 128 KiB cap (`413`) and safe JSON parsing (`400`).
+- **Scriptable CLI Subcommands & Local REST Print/Track Routes**:
+  - Added CLI subcommands `couriermcp draft`, `commit`, `track`, two-step `cancel` (`--commit <id>`), and `print` (`--preview-only`).
+  - Added Local REST routes `GET /api/v1/shipments/:waybill/track`, `POST /api/v1/shipments/label/preview`, `POST /api/v1/shipments/label/print`, and `POST /api/v1/shipments/:waybill/print`, matching updated OpenAPI 3.1 metadata.
+- **Local Customer PII Retention & Cleanup (`couriermcp privacy`)**:
+  - Added `couriermcp privacy status|purge [--days 30] [--dry-run]` and automatic daily maintenance inside `couriermcp watch` (configurable via `retentionDays` in `config.json`), purging expired/old finished previews and redacting old finished inbox/batch recipient fields while preserving `jobs/` duplicate and `book_uncertain` safety locks and the 7-day label cache TTL.
+- **Shop Key Protection & Replacement PC Recovery**:
+  - `couriermcp login` refuses to overwrite a valid active shop key unless `--force` is passed (preventing accidental stranding of paired phones and remote AI connections), while automatically allowing re-login if the stored key is no longer accepted.
+  - Added `couriermcp watch --replace-key` to cleanly register a replacement shop PC's E2EE key when recovering from `pc_key_mismatch`.
+
+### Fixed
+- **JD Cash & Receiver-Pay Mobile Links (`watch.mjs`)**: channel-aware session detection (`jd.web_send` for cash/receiver-pay vs `jd.app` for monthly), throttled automatic `sf.website` renewal during `retryBlocked()`, quota release on pre-send / rejected non-auto commits, and weight validation on JD receiver-pay links.
+- **Hong Kong 18-District Normalization (`hk-district.mjs`)**: unified Traditional/Simplified/legacy-code normalization across `jd-web.mjs` and `watch.mjs` so legacy short district codes (`KT`, `CW`, `KTW`, etc.) never fail booking or print raw codes on packing slips.
+- **Batch Totals, Concurrency & Crash Recovery (`batch-store.mjs`, `engine.mjs`)**: `batchReview` now reports `quotedCount`, `unquotedCount`, `knownSubtotalHkd`, `quoteComplete`, and sets `totalHkd: null` whenever any item lacks a quote; duplicate references are enforced inside the locked queue mutation; `batchCommit` holds a refreshed `batch` lock and startup recovery reconciles interrupted `preparing`/`submitting` items without deadlocking.
+- **Remote MCP `couriermcp_shipment_print` Ownership**: restricted waybill printing strictly to bookings owned by the calling connection.
+- **Safe Claude Desktop Config Merge (`host-setup.mjs`)**: `couriermcp setup --host claude` now refuses invalid JSON without wiping or modifying existing `claude_desktop_config.json`, and backs up before writing.
+- **Diagnostic Schema Alignment (`doctor.mjs`)**: added top-level `ok`, `cloudSyncWarning`, `worker` (`reachable`, `minClientVersion`, `latestClientVersion`, `minClientSatisfied`, `updateAvailable`), and `update` fields.
+- **Device Login Polling & Packaging Hygiene**: device login honors server poll intervals and backs off cleanly on HTTP 429; excluded Python `__pycache__` / `*.pyc` artifacts from published npm tarballs and enforced via `repo-hygiene.test.mjs`.
+
 ## [1.2.3] - 2026-12-15
 
 ### Added

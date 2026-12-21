@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {BatchStore, LOCAL_SCOPE, PRINT_MODES, canonical, codeError, maskName, queueHash, sha256Hex, visibleItems} from './batch-store.mjs';
 import {applyConfigSet, loadConfig, maskedConfigView, saveConfig} from './config-store.mjs';
 import {executeLocalHttpRequest} from './http-exec.mjs';
-import {withLocalLock} from './locks.mjs';
+import {acquireRefreshedLock, withLocalLock} from './locks.mjs';
 import {extractResponseTlvs, sealLocalPacket} from './packet-sealer.mjs';
 import {ProductsStore} from './products-store.mjs';
 import {LocalSafetyStore, isPendingPreview, jobKey, recoverInterruptedJobs} from './store.mjs';
@@ -19,6 +19,7 @@ import {PrintJournal} from '../print/paper-guard.mjs';
 import {createHalfPagePrinter} from '../print/pipeline.mjs';
 import {detectDefaultPrinter} from '../print/spooler.mjs';
 import {setupEnsureDeps} from '../setup/ensure-deps.mjs';
+import {evaluateUpdateState} from '../setup/update.mjs';
 
 const MAX_STEP_LOOP = 16;
 const JD_LABEL_SESSION_MAX = 20;
@@ -216,7 +217,9 @@ export class CourierEngine {
   }
 
   async recoverInterruptedJobs() {
-    return withLocalLock(this.dataDir, 'state', () => recoverInterruptedJobs(this.dataDir));
+    const recovered = await withLocalLock(this.dataDir, 'state', () => recoverInterruptedJobs(this.dataDir));
+    await this.batch.recoverInterrupted(this.safety).catch(() => {});
+    return recovered;
   }
 
   /**
@@ -400,11 +403,16 @@ export class CourierEngine {
     } catch (err) {
       workerHealth = {reachable: false, error: err.message};
     }
+    const update = evaluateUpdateState({
+      minClientVersion: workerHealth.min_client_version || null,
+      latestClientVersion: workerHealth.latest_client_version || null,
+    });
     return {
       approvalMode: config.approvalMode,
       autoLimits: config.autoLimits,
       hasApiKey: Boolean(config.apiKey),
       worker: workerHealth,
+      update,
       sessions,
       channels,
       batch,
@@ -805,21 +813,49 @@ export class CourierEngine {
     const visible = visibleItems(queue.items, scope);
     const queued = visible.filter(item => item.state === 'queued');
     const items = visible.map(item => this.batchItemView(item, {redact}));
-    if (!queued.length) return {state: 'batch_empty', batchReviewId: null, printMode, itemCount: 0, totalHkd: 0, items};
-    const totalHkd = Number(queued.reduce((sum, item) => sum + (item.quoteHkd || 0), 0).toFixed(2));
+    if (!queued.length) {
+      return {
+        state: 'batch_empty',
+        batchReviewId: null,
+        printMode,
+        itemCount: 0,
+        quotedCount: 0,
+        unquotedCount: 0,
+        knownSubtotalHkd: 0,
+        totalHkd: 0,
+        quoteComplete: true,
+        items,
+      };
+    }
+    const quotedCount = queued.filter(item => item.quoteHkd != null).length;
+    const unquotedCount = queued.length - quotedCount;
+    const knownSubtotalHkd = Number(queued.reduce((sum, item) => sum + (item.quoteHkd ?? 0), 0).toFixed(2));
+    const quoteComplete = unquotedCount === 0;
+    const totalHkd = quoteComplete ? knownSubtotalHkd : null;
     const hash = queueHash(queued);
-    const {batchReviewId, payload} = await this.batch.issueReview({scope, queueHash: hash, printMode, itemCount: queued.length, totalHkd});
+    const {batchReviewId, payload} = await this.batch.issueReview({
+      scope, queueHash: hash, printMode, itemCount: queued.length, totalHkd, knownSubtotalHkd, unquotedCount,
+    });
     return {
       state: 'batch_review_ready',
       batchReviewId,
       expiresAt: new Date(payload.expiresAt).toISOString(),
       printMode,
       itemCount: queued.length,
+      quotedCount,
+      unquotedCount,
+      knownSubtotalHkd,
       totalHkd,
-      unquotedCount: queued.filter(item => item.quoteHkd == null).length,
+      quoteComplete,
       queueHash: hash,
       items,
-      next: {tool: 'couriermcp_batch_commit', args: {batchReviewId}, hint: 'Confirm every item and the total with the owner first.'},
+      next: {
+        tool: 'couriermcp_batch_commit',
+        args: {batchReviewId},
+        hint: quoteComplete
+          ? 'Confirm every item and the total with the owner first.'
+          : `${unquotedCount} item(s) have no live quote (known subtotal HK$${knownSubtotalHkd}). Confirm every item with the owner before committing.`,
+      },
     };
   }
 
@@ -830,6 +866,15 @@ export class CourierEngine {
    * uncertain one is locked and the rest continue (unless failFast is true).
    */
   async batchCommit({batchReviewId, approvalToken: _approvalToken = null, failFast = false, autoPrint: _autoPrint = null} = {}, {scope = LOCAL_SCOPE, remoteLimits = null, printer = null} = {}) {
+    const batchLock = await acquireRefreshedLock(this.dataDir, 'batch', {owner: {scope}});
+    try {
+      return await this._batchCommitLocked({batchReviewId, failFast}, {scope, remoteLimits, printer});
+    } finally {
+      await batchLock.release();
+    }
+  }
+
+  async _batchCommitLocked({batchReviewId, failFast = false}, {scope = LOCAL_SCOPE, remoteLimits = null, printer = null}) {
     const payload = await this.batch.verifyReview(batchReviewId);
     if (payload.scope !== scope) throw codeError('batch_review_invalid');
     const prior = await this.batch.ledgerEntry(payload.nonce);
@@ -840,11 +885,12 @@ export class CourierEngine {
     const queued = visibleItems((await this.batch.load()).items, scope).filter(item => item.state === 'queued');
     if (queued.length !== payload.itemCount || queueHash(queued) !== payload.queueHash) throw codeError('batch_review_stale');
 
+    const reservedHkd = payload.totalHkd ?? payload.knownSubtotalHkd ?? 0;
     let reserved = false;
     if (remoteLimits) {
       if (queued.some(item => item.quoteHkd == null)) throw codeError('quote_missing');
       try {
-        await this.safety.checkAndRecordAutoCommit({estimatedHkd: payload.totalHkd, parcels: payload.itemCount, autoLimits: remoteLimits, counter: 'remote_mcp'});
+        await this.safety.checkAndRecordAutoCommit({estimatedHkd: reservedHkd, parcels: payload.itemCount, autoLimits: remoteLimits, counter: 'remote_mcp'});
       } catch (err) {
         if (err.code === 'auto_limit_exceeded') throw codeError('remote_limit_exceeded', {limits: remoteLimits, retryable: false});
         throw err;
@@ -854,7 +900,7 @@ export class CourierEngine {
     try {
       await this.batch.consumeReview(payload);
     } catch (err) {
-      if (reserved) await this.safety.releaseAutoCommit({parcels: payload.itemCount, estimatedHkd: payload.totalHkd, counter: 'remote_mcp'});
+      if (reserved) await this.safety.releaseAutoCommit({parcels: payload.itemCount, estimatedHkd: reservedHkd, counter: 'remote_mcp'});
       throw err;
     }
 

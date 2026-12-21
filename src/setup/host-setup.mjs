@@ -271,27 +271,48 @@ export async function installGeminiConfig({dryRun = false, home = homedir(), nod
   return {host: 'gemini', target, updated: true, backup};
 }
 
-export async function installHostConfig(host, {dryRun = false, home} = {}) {
+export async function installHostConfig(host, {dryRun = false, home, now = () => Date.now()} = {}) {
   const id = String(host || '').toLowerCase();
-  if (id === 'muse') return installMuseConfig({dryRun, ...(home ? {home} : {})});
-  if (id === 'hermes' || id === 'hermes-agent') return installHermesConfig({dryRun, ...(home ? {home} : {})});
-  if (id === 'gemini' || id === 'gemini-cli') return installGeminiConfig({dryRun, ...(home ? {home} : {})});
+  if (id === 'muse') return installMuseConfig({dryRun, ...(home ? {home} : {}), now});
+  if (id === 'hermes' || id === 'hermes-agent') return installHermesConfig({dryRun, ...(home ? {home} : {}), now});
+  if (id === 'gemini' || id === 'gemini-cli') return installGeminiConfig({dryRun, ...(home ? {home} : {}), now});
   const snippet = buildHostSnippet(id);
 
-  if (id === 'claude' && process.platform === 'darwin') {
-    const target = join(homedir(), 'Library/Application Support/Claude/claude_desktop_config.json');
+  if (id === 'claude' && (process.platform === 'darwin' || home)) {
+    const target = join(home || homedir(), 'Library/Application Support/Claude/claude_desktop_config.json');
+    let raw = null;
+    try {
+      raw = await readFile(target, 'utf8');
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    let current = {};
+    if (raw != null && raw.trim()) {
+      try {
+        current = JSON.parse(raw);
+      } catch {
+        throw Object.assign(new Error(`${target} is not valid JSON; fix it by hand, then rerun.`), {code: 'invalid_host_config'});
+      }
+      if (!current || typeof current !== 'object' || Array.isArray(current)) {
+        throw Object.assign(new Error(`${target} must contain a JSON object.`), {code: 'invalid_host_config'});
+      }
+      if (current.mcpServers != null && (typeof current.mcpServers !== 'object' || Array.isArray(current.mcpServers))) {
+        throw Object.assign(new Error(`${target}: mcpServers must be an object.`), {code: 'invalid_host_config'});
+      }
+    }
     if (dryRun) return {host: id, target, dryRun: true, snippet};
     await mkdir(dirname(target), {recursive: true});
-    let current = {};
-    try {
-      current = JSON.parse(await readFile(target, 'utf8'));
-      await copyFile(target, `${target}.bak.${Date.now()}`);
-    } catch {
-      current = {};
+    let backup = null;
+    if (raw != null) {
+      backup = `${target}.bak.${now()}`;
+      await copyFile(target, backup);
     }
-    current.mcpServers = {...(current.mcpServers || {}), ...snippet.entry.mcpServers};
-    await writeFile(target, `${JSON.stringify(current, null, 2)}\n`, 'utf8');
-    return {host: id, target, updated: true};
+    const next = {
+      ...current,
+      mcpServers: {...(current.mcpServers || {}), ...snippet.entry.mcpServers},
+    };
+    await writeFile(target, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+    return {host: id, target, updated: true, backup};
   }
 
   return {host: id, updated: false, snippet};

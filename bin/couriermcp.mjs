@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {resolve} from 'node:path';
 import {CLIENT_VERSION, initConfig, loadConfig, publicConfigView} from '../src/core/config-store.mjs';
 import {CourierEngine} from '../src/core/engine.mjs';
 import {defaultDataDir} from '../src/core/paths.mjs';
@@ -8,6 +9,9 @@ import {startLocalApiServer} from '../src/adapters/rest/server.mjs';
 import {startLocalDeskServer} from '../src/adapters/desk/server.mjs';
 import {runDoctor} from '../src/setup/doctor.mjs';
 import {buildHostSnippet, installHostConfig} from '../src/setup/host-setup.mjs';
+import {installServices, serviceStatus, uninstallServices} from '../src/setup/service.mjs';
+import {runClientUpdate} from '../src/setup/update.mjs';
+import {inspectLocalRetention, purgeLocalPii} from '../src/core/privacy.mjs';
 import {RelayWatcher, createPairing, listPhones, revokePhones} from '../src/core/watch.mjs';
 import {renderQrTerminal} from '../src/core/qr.mjs';
 import {createAgentLink, createAgentToken, listAgents, parseScopesArg, revokeAgent, revokeAllAgents} from '../src/core/agents.mjs';
@@ -152,6 +156,7 @@ async function watchCommand({dataDir, flags}) {
     engine,
     intervalMs: Math.max(1000, Number(flags.interval) || 3000),
     useWebSocket: !flags['no-ws'],
+    replaceKey: Boolean(flags['replace-key']),
     logger: logLine,
   });
   await watcher.start();
@@ -286,11 +291,165 @@ async function authCommand({dataDir, rest, flags}) {
   }
 }
 
+async function draftCommand({dataDir, flags}) {
+  const engine = new CourierEngine({dataDir});
+  const carrier = String(flags.carrier || '').toLowerCase();
+  if (carrier !== 'sf' && carrier !== 'jd') {
+    throw Object.assign(new Error('Usage: couriermcp draft --carrier sf|jd --to-name NAME --to-phone PHONE --to-address ADDR [--pay sender|receiver|monthly|cash] [--weight KG] [--cargo NAME] [--reference REF]'), {code: 'validation_error'});
+  }
+  const items = typeof flags.items === 'string'
+    ? flags.items.split(',').map(s => s.trim()).filter(Boolean)
+    : undefined;
+  const input = {
+    carrier,
+    ...(flags.pay ? {payMethod: String(flags.pay)} : {}),
+    ...(flags.reference ? {reference: String(flags.reference)} : {}),
+    ...(flags.weight != null ? {weightKg: Number(flags.weight)} : {}),
+    ...(flags.cargo ? {cargoName: String(flags.cargo)} : {}),
+    ...(flags.remark ? {remark: String(flags.remark)} : {}),
+    ...(items ? {items} : {}),
+    recipient: {
+      name: String(flags['to-name'] || ''),
+      phone: String(flags['to-phone'] || ''),
+      address: String(flags['to-address'] || ''),
+      ...(flags['to-district'] ? {district: String(flags['to-district'])} : {}),
+    },
+  };
+  const result = await engine.draftShipment(input, {source: 'cli'});
+  console.log(JSON.stringify({ok: true, result}, null, 2));
+}
+
+async function commitCommand({dataDir, rest, flags}) {
+  const draftId = typeof flags.draft === 'string' ? flags.draft : rest[0];
+  if (!draftId) {
+    throw Object.assign(new Error('Usage: couriermcp commit --draft <draftId>'), {code: 'validation_error'});
+  }
+  const engine = new CourierEngine({dataDir});
+  const out = await engine.commitShipment({draftId, auto: false});
+  console.log(JSON.stringify({ok: true, ...out}, null, 2));
+}
+
+async function trackCommand({dataDir, rest, flags}) {
+  const waybillNo = String(flags.waybill || rest[0] || '').trim().toUpperCase();
+  if (!waybillNo) {
+    throw Object.assign(new Error('Usage: couriermcp track <waybillNo> [--carrier sf|jd]'), {code: 'validation_error'});
+  }
+  const carrier = String(flags.carrier || (waybillNo.startsWith('JD') ? 'jd' : 'sf')).toLowerCase();
+  const engine = new CourierEngine({dataDir});
+  const out = typeof engine.shipmentTrack === 'function'
+    ? await engine.shipmentTrack({carrier, waybillNo})
+    : await engine.trackShipment({carrier, waybillNo});
+  console.log(JSON.stringify({ok: true, ...out}, null, 2));
+}
+
+async function cancelCommand({dataDir, rest, flags}) {
+  const engine = new CourierEngine({dataDir});
+  if (typeof flags.commit === 'string' && flags.commit.trim()) {
+    const out = await engine.commitCancel({cancelPreviewId: flags.commit.trim()});
+    console.log(JSON.stringify({ok: true, ...out}, null, 2));
+    return;
+  }
+  const waybillNo = String(flags.waybill || rest[0] || '').trim().toUpperCase();
+  if (!waybillNo) {
+    throw Object.assign(new Error('Usage: couriermcp cancel <waybillNo> [--carrier sf|jd] [--reason TEXT]  |  couriermcp cancel --commit <cancelPreviewId>'), {code: 'validation_error'});
+  }
+  const carrier = String(flags.carrier || (waybillNo.startsWith('JD') ? 'jd' : 'sf')).toLowerCase();
+  const preview = typeof engine.cancelPreview === 'function'
+    ? await engine.cancelPreview({carrier, waybillNo, ...(flags.reason ? {reason: String(flags.reason)} : {})})
+    : await engine.previewCancel({carrier, waybillNo, ...(flags.reason ? {reason: String(flags.reason)} : {})});
+  console.log(JSON.stringify({
+    ok: true,
+    result: preview,
+    next: `To confirm cancellation, run: couriermcp cancel --commit ${preview.cancelPreviewId}`,
+  }, null, 2));
+}
+
+async function printCommand({dataDir, rest, flags}) {
+  const waybillNo = String(flags.waybill || rest[0] || '').trim().toUpperCase();
+  if (!waybillNo) {
+    throw Object.assign(new Error('Usage: couriermcp print <waybillNo> [--carrier sf|jd] [--items "item1,item2"] [--preview-only] [--allow-reprint]'), {code: 'validation_error'});
+  }
+  const carrier = String(flags.carrier || (waybillNo.startsWith('JD') ? 'jd' : 'sf')).toLowerCase();
+  const items = typeof flags.items === 'string' ? flags.items.split(',').map(s => s.trim()).filter(Boolean) : [];
+  const engine = new CourierEngine({dataDir});
+  const preview = await engine.labelPreview({
+    carrier,
+    waybillNo,
+    items,
+    includeThumbnail: false,
+  });
+  if (flags['preview-only']) {
+    console.log(JSON.stringify({ok: true, result: preview}, null, 2));
+    return;
+  }
+  const ackLines = flags['ack-truncated'] != null ? Number(flags['ack-truncated']) : null;
+  const result = await engine.labelPrint({
+    printPreviewId: preview.printPreviewId,
+    acknowledgeTruncatedLines: Number.isInteger(ackLines) ? ackLines : null,
+    allowReprint: Boolean(flags['allow-reprint']),
+  });
+  console.log(JSON.stringify({ok: true, result}, null, 2));
+}
+
+async function serviceCommand({dataDir, rest, flags}) {
+  const sub = String(rest[0] || 'status').toLowerCase();
+  const target = typeof flags.target === 'string' ? flags.target : (sub === 'status' ? 'both' : 'watch');
+  if (sub === 'install') {
+    const customDataDir = (flags['data-dir'] || process.env.COURIERMCP_HOME) ? resolve(dataDir) : null;
+    const out = await installServices({
+      target,
+      dryRun: Boolean(flags['dry-run']),
+      force: Boolean(flags.force),
+      dataDir: customDataDir,
+    });
+    console.log(JSON.stringify({ok: true, ...out}, null, 2));
+    return;
+  }
+  if (sub === 'status') {
+    const out = await serviceStatus({target});
+    console.log(JSON.stringify({ok: true, ...out}, null, 2));
+    return;
+  }
+  if (sub === 'uninstall') {
+    const out = await uninstallServices({target});
+    console.log(JSON.stringify({ok: true, ...out}, null, 2));
+    return;
+  }
+  throw Object.assign(new Error(`Unknown service subcommand: ${sub}. Use install, status, or uninstall.`), {code: 'validation_error'});
+}
+
+async function privacyCommand({dataDir, rest, flags}) {
+  const sub = String(rest[0] || 'status').toLowerCase();
+  const config = await loadConfig(dataDir);
+  const days = flags.days != null ? Number(flags.days) : (config.retentionDays ?? 30);
+  if (sub === 'status') {
+    const report = await inspectLocalRetention(dataDir, {days});
+    console.log(JSON.stringify({ok: true, ...report}, null, 2));
+    return;
+  }
+  if (sub === 'purge') {
+    const report = await purgeLocalPii(dataDir, {days, dryRun: Boolean(flags['dry-run'])});
+    console.log(JSON.stringify({ok: true, ...report}, null, 2));
+    return;
+  }
+  throw Object.assign(new Error(`Unknown privacy subcommand: ${sub}. Use status or purge.`), {code: 'validation_error'});
+}
+
+async function updateCommand({dataDir, flags}) {
+  const result = await runClientUpdate({
+    dataDir,
+    to: typeof flags.to === 'string' ? flags.to : null,
+    checkOnly: Boolean(flags.check),
+    force: Boolean(flags.force),
+  });
+  console.log(JSON.stringify({ok: true, ...result}, null, 2));
+}
+
 async function main() {
   const {cmd, rest, flags} = parseArgs(process.argv.slice(2));
   const dataDir = flags['data-dir'] || defaultDataDir();
 
-  if (flags.version || cmd === 'version' || cmd === '-v') {
+  if (cmd === 'version' || cmd === '-v' || (flags.version && cmd === 'help')) {
     console.log(CLIENT_VERSION);
     return;
   }
@@ -323,13 +482,35 @@ async function main() {
     const config = await loadConfig(dataDir);
     const engine = new CourierEngine({dataDir, config});
     const wc = await engine.workerClient();
+    if (config.apiKey && !flags.force) {
+      // Allow re-login automatically if the existing key is rejected as invalid_key;
+      // otherwise protect the shopId so paired phones & remote AI agents are not stranded.
+      let keyInvalid = false;
+      try {
+        await wc.post('/v1/address/resolve-hk', {address: '觀塘區'});
+      } catch (err) {
+        if (err?.httpStatus === 401 || err?.code === 'invalid_key') keyInvalid = true;
+      }
+      if (!keyInvalid) {
+        throw Object.assign(
+          new Error('This machine already has an active CourierMCP key. Re-logging in creates a NEW shopId and strands any paired phones or remote AI agents. Pass --force only if you intentionally want a brand-new shop identity.'),
+          {code: 'existing_api_key_present'},
+        );
+      }
+    }
     const started = await startDeviceLogin({workerClient: wc});
     console.error(`Open in browser to authorize this shop key: ${started.verifyUrl}\nUser code: ${started.userCode}`);
     if (flags['no-poll']) {
       console.log(JSON.stringify({ok: true, ...started}, null, 2));
       return;
     }
-    const done = await pollDeviceLogin({workerClient: wc, deviceCode: started.deviceCode, config, dataDir});
+    const done = await pollDeviceLogin({
+      workerClient: wc,
+      deviceCode: started.deviceCode,
+      config,
+      dataDir,
+      intervalMs: Math.max(2000, Number(started.interval || 5) * 1000),
+    });
     console.log(JSON.stringify({ok: true, ...done}, null, 2));
     return;
   }
@@ -384,6 +565,14 @@ async function main() {
   if (cmd === 'products') return productsCommand({dataDir, rest, flags});
   if (cmd === 'agent') return agentCommand({dataDir, rest, flags});
   if (cmd === 'auth') return authCommand({dataDir, rest, flags});
+  if (cmd === 'draft') return draftCommand({dataDir, flags});
+  if (cmd === 'commit') return commitCommand({dataDir, rest, flags});
+  if (cmd === 'track') return trackCommand({dataDir, rest, flags});
+  if (cmd === 'cancel') return cancelCommand({dataDir, rest, flags});
+  if (cmd === 'print') return printCommand({dataDir, rest, flags});
+  if (cmd === 'service') return serviceCommand({dataDir, rest, flags});
+  if (cmd === 'privacy') return privacyCommand({dataDir, rest, flags});
+  if (cmd === 'update') return updateCommand({dataDir, flags});
 
   if (cmd === 'status') {
     const engine = new CourierEngine({dataDir});
@@ -408,8 +597,19 @@ Usage:
   couriermcp pair [--label NAME] [--rotate] [--web-url URL]
                                         Show a single-use phone pairing QR (interactive terminal only)
   couriermcp pair --list | --revoke ID  List or revoke paired phones
-  couriermcp watch [--interval 3000] [--no-ws]
+  couriermcp watch [--interval 3000] [--no-ws] [--replace-key]
                                         Receive one-off link orders & phone requests (outbound only)
+  couriermcp draft --carrier sf|jd ...  Create a single-use shipment draft preview (--json)
+  couriermcp commit --draft <draftId>   Commit a confirmed draftId to book the parcel
+  couriermcp track <waybillNo>          Track a waybill (auto-detects SF / JD)
+  couriermcp cancel <waybillNo>         Create a cancel preview (use --commit <id> to confirm)
+  couriermcp print <waybillNo>          Preview and print half-page A4 waybill (--preview-only)
+  couriermcp service install|status|uninstall [--target watch|serve|both] [--dry-run] [--force]
+                                        Install/manage macOS LaunchAgent or Linux systemd user service
+  couriermcp privacy status|purge [--days 30] [--dry-run]
+                                        Inspect or purge old local customer PII (keeps safety locks)
+  couriermcp update [--check] [--to X.Y.Z] [--force]
+                                        Check or update @couriermcp/client to the latest verified release
   couriermcp agent link|token [--label NAME] [--scopes mcp:read,mcp:draft,...]
                                         Connect a cloud AI (Google Gemini, Meta Muse, Claude, ChatGPT) to the remote MCP
                                         (interactive terminal only; link = one-time code, token = static bearer)

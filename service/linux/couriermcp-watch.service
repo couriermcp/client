@@ -1,0 +1,19 @@
+# Linux systemd --user service template for CourierMCP Watch (mobile links + Remote MCP).
+# Install via: couriermcp service install --target watch
+# Or manually to ~/.config/systemd/user/couriermcp-watch.service, replace /PATH/TO paths,
+# then run: systemctl --user daemon-reload && systemctl --user enable --now couriermcp-watch
+# To keep running without an active login shell: loginctl enable-linger $USER
+[Unit]
+Description=CourierMCP Outbound Relay Watcher (Mobile Links & Remote MCP)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/PATH/TO/couriermcp
+ExecStart=/usr/bin/node /PATH/TO/couriermcp/bin/couriermcp.mjs watch
+Restart=on-failure
+RestartSec=5
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target

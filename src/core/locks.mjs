@@ -60,7 +60,7 @@ async function isLockStale(lockDir, owner, staleMs, nowMs) {
   } catch {
     return true;
   }
-  if (owner?.acquiredAt) {
+  if (owner?.acquiredAt && !owner?.refreshed) {
     const acquiredMs = Date.parse(owner.acquiredAt);
     if (Number.isFinite(acquiredMs) && nowMs - acquiredMs > staleMs) return true;
   }
@@ -223,7 +223,7 @@ export async function acquireRefreshedLock(dataDir, name, {staleMs = 90 * 1000, 
     await rm(lockDir, {recursive: true, force: true});
     await mkdir(lockDir, {mode: 0o700});
   }
-  await writeFile(metaFile, JSON.stringify({pid: process.pid, host: hostname(), token, acquiredAt: new Date().toISOString(), at: new Date().toISOString(), ...owner}), {mode: 0o600});
+  await writeFile(metaFile, JSON.stringify({pid: process.pid, host: hostname(), token, refreshed: true, acquiredAt: new Date().toISOString(), at: new Date().toISOString(), ...owner}), {mode: 0o600});
   let released = false;
   const timer = setInterval(() => {
     const t = new Date();

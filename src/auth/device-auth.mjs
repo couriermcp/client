@@ -11,9 +11,20 @@ export async function startDeviceLogin({workerClient}) {
   return data.result || data;
 }
 
-export async function pollDeviceLogin({workerClient, deviceCode, config, dataDir, maxAttempts = 60, intervalMs = 2000}) {
+export async function pollDeviceLogin({workerClient, deviceCode, config, dataDir, maxAttempts = 60, intervalMs = 5000}) {
+  let waitMs = Math.max(1000, Number(intervalMs) || 5000);
   for (let i = 0; i < maxAttempts; i++) {
-    const {data} = await workerClient.post('/v1/auth/device/poll', {deviceCode}, {requireKey: false});
+    let data;
+    try {
+      ({data} = await workerClient.post('/v1/auth/device/poll', {deviceCode}, {requireKey: false}));
+    } catch (err) {
+      if (err?.httpStatus === 429 || err?.code === 'rate_limited') {
+        waitMs = Math.min(15000, Math.max(waitMs, 5000) + 2000);
+        await new Promise(r => setTimeout(r, waitMs));
+        continue;
+      }
+      throw err;
+    }
     const res = data.result || data;
     const issuedKey = res.key || res.apiKey;
     if ((res.status === 'issued' || res.status === 'approved') && issuedKey) {
@@ -31,7 +42,10 @@ export async function pollDeviceLogin({workerClient, deviceCode, config, dataDir
       err.code = `device_auth_${res.status}`;
       throw err;
     }
-    await new Promise(r => setTimeout(r, intervalMs));
+    if (Number.isFinite(res.interval) && res.interval >= 1) {
+      waitMs = Math.max(waitMs, res.interval * 1000);
+    }
+    await new Promise(r => setTimeout(r, waitMs));
   }
   const err = new Error('device_auth_timeout');
   err.code = 'device_auth_timeout';

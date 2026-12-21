@@ -55,6 +55,7 @@ export function createDefaultConfig() {
     webUrl: 'https://couriermcp.com',
     apiPort: 3781,
     deskPort: 3782,
+    retentionDays: 30,
     localApiBearerToken: randomBytes(32).toString('hex'),
     deskSessionSecret: randomBytes(32).toString('hex'),
     shopSalt: randomBytes(16).toString('hex'),
@@ -173,6 +174,11 @@ export function validateConfig(raw) {
   if (merged.defaultCarrier !== 'sf' && merged.defaultCarrier !== 'jd') {
     throw new Error(`invalid_default_carrier:${merged.defaultCarrier}`);
   }
+  const retention = raw?.retentionDays === undefined ? base.retentionDays : Number(raw.retentionDays);
+  if (!Number.isInteger(retention) || retention < 1 || retention > 365) {
+    throw configValidationError('retentionDays must be an integer between 1 and 365.', 'retentionDays');
+  }
+  merged.retentionDays = retention;
   const phone = String(merged.sender.phone || '').trim();
   if (phone && !HK_PHONE_RE.test(phone)) {
     throw configValidationError('sender.phone must be an 8-digit Hong Kong phone number.', 'sender.phone');
@@ -320,6 +326,7 @@ export function publicConfigView(config) {
     webUrl: config.webUrl,
     apiPort: config.apiPort,
     deskPort: config.deskPort,
+    retentionDays: config.retentionDays ?? 30,
     sender: config.sender,
     sf: config.sf,
     jd: config.jd,

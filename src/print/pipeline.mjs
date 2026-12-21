@@ -190,7 +190,11 @@ export async function runRenderer(args, {execImpl = execFileAsync, python = null
   const py = python || (await resolvePython({execImpl}));
   let stdout;
   try {
-    ({stdout} = await execImpl(py, [RENDER_SCRIPT, ...args], {timeout: 180000, maxBuffer: 4 * 1024 * 1024}));
+    ({stdout} = await execImpl(py, [RENDER_SCRIPT, ...args], {
+      timeout: 180000,
+      maxBuffer: 4 * 1024 * 1024,
+      env: {...process.env, PYTHONDONTWRITEBYTECODE: '1'},
+    }));
   } catch (err) {
     const reported = String(err?.stderr || '').trim().split('\n').pop();
     throw codeError(/^[a-z][a-z0-9_]{2,60}$/.test(reported || '') ? reported : 'label_unavailable', {notSent: true});
@@ -209,6 +213,7 @@ export async function renderThumbnailPng(pngPath, {execImpl = execFileAsync, pyt
     const {stdout} = await execImpl(py, ['-c', THUMBNAIL_PY, pngPath, String(maxBytes)], {
       timeout: 15000,
       maxBuffer: 4 * 1024 * 1024,
+      env: {...process.env, PYTHONDONTWRITEBYTECODE: '1'},
     });
     const b64 = String(stdout || '').trim();
     if (!b64) return {thumbnailOmittedReason: 'pillow_unavailable'};

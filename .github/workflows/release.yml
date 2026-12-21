@@ -69,6 +69,8 @@ jobs:
           sudo apt-get update && sudo apt-get install -y poppler-utils
 
       - name: Run full test suite before publish
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
         run: npm test
 
       - name: Publish @couriermcp/client via npm Trusted Publishing (OIDC + Provenance)
