@@ -12,6 +12,10 @@ export function isWslEnvironment({os = platform(), kernel = release(), env = pro
   return Boolean(env.WSL_DISTRO_NAME || env.WSL_INTEROP) || /microsoft|wsl/i.test(kernel);
 }
 
+export function isNativeWindows({os = platform()} = {}) {
+  return os === 'win32';
+}
+
 const PS_PRELUDE = `$ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -130,9 +134,9 @@ export async function defaultPsRun(script, payload, {binary = 'powershell.exe', 
   }
 }
 
-export async function detectDefaultPrinter({execImpl = execFileAsync, wsl = isWslEnvironment(), psRun = defaultPsRun} = {}) {
+export async function detectDefaultPrinter({execImpl = execFileAsync, wsl = isWslEnvironment(), win32 = isNativeWindows(), psRun = defaultPsRun} = {}) {
   try {
-    if (wsl) return String((await psRun(PS_DEFAULT_PRINTER, {}, {timeoutMs: 10000})).stdout || '').trim() || null;
+    if (wsl || win32) return String((await psRun(PS_DEFAULT_PRINTER, {}, {timeoutMs: 10000})).stdout || '').trim() || null;
     const {stdout} = await execImpl('lpstat', ['-d'], {env: {...process.env, LC_ALL: 'C'}});
     const match = String(stdout || '').match(/[:：]\s*(\S+)\s*$/);
     return match ? match[1].trim() : null;
@@ -193,8 +197,9 @@ export async function spoolHalfPageA4({
   allowReprint = false,
   execImpl = execFileAsync,
   wsl = isWslEnvironment(),
+  win32 = isNativeWindows(),
   psRun = defaultPsRun,
-  toWinPath = file => wslToWinPath(file, {execImpl}),
+  toWinPath = file => (win32 ? Promise.resolve(file) : wslToWinPath(file, {execImpl})),
   verifySlip,
   verifyOptions = {},
 }) {
@@ -203,13 +208,14 @@ export async function spoolHalfPageA4({
     await journal.assertCanPrint(waybillNo, {allowReprint});
     const sheet = await assertHalfPageSheet(pngPath, {id: waybillNo, carrier, expectedSha256, ...(verifySlip ? {verifySlip} : {}), execImpl, ...verifyOptions});
 
-    const targetPrinter = printer || (await detectDefaultPrinter({execImpl, wsl, psRun}));
+    const usePowershell = wsl || win32;
+    const targetPrinter = printer || (await detectDefaultPrinter({execImpl, wsl, win32, psRun}));
     if (!targetPrinter) throw codeError('no_printer', {notSent: true});
 
     let winPath = null;
     let before = [];
-    if (wsl) {
-      winPath = await toWinPath(pngPath);
+    if (usePowershell) {
+      winPath = win32 ? pngPath : await toWinPath(pngPath);
       await assertWslA4(targetPrinter, {psRun});
     } else {
       try {
@@ -219,7 +225,7 @@ export async function spoolHalfPageA4({
       }
     }
 
-    const backend = wsl ? 'wsl_host' : 'cups';
+    const backend = win32 ? 'win32_ps' : (wsl ? 'wsl_host' : 'cups');
     await journal.beginPrinting(waybillNo, {allowReprint, meta: {printer: targetPrinter, backend, sheetSha256: sheet.sheetSha256}});
     const uncertain = async (code, reason = code) => {
       await journal.markUncertain(waybillNo, reason);
@@ -231,7 +237,7 @@ export async function spoolHalfPageA4({
     };
 
     let printerJobId;
-    if (wsl) {
+    if (usePowershell) {
       const docName = `couriermcp-half-page-${waybillNo}-${randomBytes(4).toString('hex')}`;
       let stdout;
       try {

@@ -67,7 +67,7 @@ const THUMBNAIL_PY = [
 const clip = value => String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, MAX_LINE);
 
 /** packing.json for render-half-page.py. Paper only: this never leaves the PC. */
-export function packingSpec({waybillNo, reference = null, items = [], recipient = null, remark = null, shopName = ''}) {
+export function packingSpec({waybillNo, reference = null, items = [], recipient = null, remark = null, shopName = '', sender = null, stickerCode = null, checkboxItems = false}) {
   const lines = (Array.isArray(items) ? items : []).slice(0, 40).map(item => {
     if (typeof item === 'string') return clip(item);
     const qty = Number.isInteger(item?.qty) ? ` × ${item.qty}` : '';
@@ -83,11 +83,18 @@ export function packingSpec({waybillNo, reference = null, items = [], recipient 
     clip(pt?.hkDistrict18 || recipient.district || ''),
     clip(cleanAddr),
   ].filter(Boolean) : [];
+  const senderLines = sender && typeof sender === 'object' ? [
+    clip([sender.name, sender.phone].filter(Boolean).join('  ')),
+    clip(sender.address || ''),
+  ].filter(Boolean) : [];
   return {
     title: clip(shopName ? `${shopName} 出貨單 / Packing slip` : '出貨單 / Packing slip'),
+    ...(stickerCode ? {stickerCode: clip(stickerCode)} : {}),
+    ...(checkboxItems ? {checkboxItems: true, largePrint: true} : {}),
     reference: reference ? clip(reference) : null,
     waybillNo,
     items: lines,
+    ...(senderLines.length ? {senderLines} : {}),
     ...(recipientLines.length ? {recipientLines} : {}),
     ...(remark ? {remark: clip(remark)} : {}),
   };
@@ -287,6 +294,10 @@ export function createHalfPagePrinter({
     recipient = null,
     reference = null,
     remark = null,
+    shopName = null,
+    sender = null,
+    stickerCode = null,
+    checkboxItems = false,
     freshLabel = true,
   }) {
     assertWaybill(waybillNo);
@@ -318,7 +329,17 @@ export function createHalfPagePrinter({
     if (typeof packingListText === 'string') {
       args.push('--text', packingListText);
     } else {
-      await writePrivate(files.packing, JSON.stringify(packingSpec({waybillNo, reference, items, recipient, remark, shopName: config.shopName})));
+      await writePrivate(files.packing, JSON.stringify(packingSpec({
+        waybillNo,
+        reference,
+        items,
+        recipient,
+        remark,
+        shopName: shopName || config.shopName,
+        sender,
+        stickerCode,
+        checkboxItems,
+      })));
       args.push('--packing', files.packing);
     }
     args.push(...common);

@@ -187,21 +187,28 @@ def text_capacity(size_pt):
     return text_box()[3] // line_height(size_pt)
 
 
-# 12pt -> 11.5pt -> 11pt with a 1.35x line box (35 / 36 / 38 lines). Still too
-# long at 11pt: the last line becomes "＋未印 N 行" and the omission is reported.
-def layout_text(text, max_width, max_height):
+def draw_checkbox_square(draw, x, y, size_px):
+    pad = max(1, int(round(size_px * 0.14)))
+    box = max(6, int(round(size_px * 0.72)))
+    thick = max(2, int(round(DPI / 127.0)))
+    top = y + max(1, int(round((size_px - box) * 0.52)))
+    draw.rectangle([x + pad, top, x + pad + box, top + box], outline='black', width=thick)
+    return x + pad + box + max(4, int(round(size_px * 0.3)))
+
+
+def layout_text_range(text, max_width, max_height, start_pt=TEXT_START_PT, min_pt=TEXT_MIN_PT):
     if text == '':
-        return [], None, 0, 'full', TEXT_START_PT, 0
-    size = TEXT_START_PT
+        return [], None, 0, 'full', start_pt, 0
+    size = start_pt
     chosen = None
-    while size >= TEXT_MIN_PT - 1e-6:
+    while size >= min_pt - 1e-6:
         font = load_font(size)
         lines = []
         for paragraph in text.split('\n'):
             lines.extend(wrap_paragraph(paragraph, font, max_width))
         line_h = line_height(size)
         if len(lines) * line_h <= max_height:
-            fit = 'full' if abs(size - TEXT_START_PT) < 1e-6 else 'reduced'
+            fit = 'full' if abs(size - start_pt) < 1e-6 else 'reduced'
             return lines, font, line_h, fit, size, 0
         chosen = (lines, font, line_h, size)
         size = round(size - TEXT_STEP_PT, 2)
@@ -215,13 +222,25 @@ def layout_text(text, max_width, max_height):
     return shown, font, line_h, 'truncated', size, omitted
 
 
-def draw_text(sheet, text):
+# 12pt -> 11.5pt -> 11pt with a 1.35x line box (35 / 36 / 38 lines). Still too
+# long at 11pt: the last line becomes "＋未印 N 行" and the omission is reported.
+def layout_text(text, max_width, max_height):
+    return layout_text_range(text, max_width, max_height, TEXT_START_PT, TEXT_MIN_PT)
+
+
+def draw_text(sheet, text, start_pt=TEXT_START_PT):
     draw = ImageDraw.Draw(sheet)
     x, y0, max_w, max_h = text_box()
-    lines, font, line_h, fit, size, omitted = layout_text(text, max_w, max_h)
+    lines, font, line_h, fit, size, omitted = layout_text_range(text, max_w, max_h, start_pt, TEXT_MIN_PT)
     y = y0
+    font_px = max(1, int(round(float(size) * DPI / 72.0)))
     for line in lines:
-        draw.text((x, y), line, fill='black', font=font)
+        if line.startswith('☐ ') or line.startswith('[ ] '):
+            label = line[2:] if line.startswith('☐ ') else line[4:]
+            tx = draw_checkbox_square(draw, x, y, font_px)
+            draw.text((tx, y), label, fill='black', font=font)
+        else:
+            draw.text((x, y), line, fill='black', font=font)
         y += line_h
     return {
         'textFit': fit,
@@ -256,7 +275,7 @@ def contain(image, target):
     return canvas
 
 
-def compose_sheet(label, width_mm, height_mm, text, fit='native'):
+def compose_sheet(label, width_mm, height_mm, text, fit='native', start_pt=TEXT_START_PT):
     if width_mm <= 0 or height_mm <= 0:
         raise HalfPageError('label_size_required')
     sheet = Image.new('RGB', (px(A4_MM[0]), px(A4_MM[1])), 'white')
@@ -277,7 +296,7 @@ def compose_sheet(label, width_mm, height_mm, text, fit='native'):
     if x + label.width > fold_x or y + label.height > page_h:
         raise HalfPageError('label_unavailable')
     sheet.paste(label, (x, y))
-    text_meta = draw_text(sheet, text)
+    text_meta = draw_text(sheet, text, start_pt=start_pt)
     draw_fold(sheet)
     public_scale = 1 if abs(scale - 1) < 1e-9 else round(scale, 6)
     return sheet, {
@@ -340,19 +359,25 @@ def packing_text(packing):
         raise HalfPageError('text_unreadable')
     rule = '-' * 32
     lines = []
+    if packing.get('stickerCode'):
+        lines.append(f"☐ {packing['stickerCode']}")
     if packing.get('title'):
         lines.append(str(packing['title']))
     if packing.get('reference'):
         lines.append(f"Ref: {packing['reference']}")
     if packing.get('waybillNo'):
         lines.append(f"Waybill: {packing['waybillNo']}")
+    sender_lines = [str(x) for x in packing.get('senderLines') or [] if str(x).strip()]
+    if sender_lines:
+        lines += [rule, '寄件店舖 / Sender', *sender_lines]
     recipient = [str(x) for x in packing.get('recipientLines') or [] if str(x).strip()]
     if recipient:
         lines += [rule, '收件人 / Recipient', *recipient]
     items = [str(x) for x in packing.get('items') or []]
     if items:
         lines.append(rule)
-        lines += [f'• {item}' for item in items]
+        bullet = '☐ ' if packing.get('checkboxItems') else '• '
+        lines += [f'{bullet}{item}' for item in items]
     if packing.get('remark'):
         lines += [rule, f"備註 / Remark: {packing['remark']}"]
     return '\n'.join(lines)
@@ -1380,6 +1405,17 @@ def verify_sheet(path, expected, carrier, images, grids):
     return {'ok': True, 'verified': True, 'carrier': carrier, 'waybillNo': expected, 'inkRatio': assert_inked(sheet)}
 
 
+def packing_start_pt(options):
+    if 'packing' in options:
+        try:
+            data = json.loads(Path(options['packing']).read_text(encoding='utf-8-sig'))
+            if isinstance(data, dict) and data.get('largePrint'):
+                return 16.0
+        except (OSError, ValueError):
+            pass
+    return TEXT_START_PT
+
+
 def compose_sf(options, images, grids):
     label_path, pages_path, out = options.get('label'), options.get('pages'), options['out']
     if not label_path or not pages_path:
@@ -1388,7 +1424,7 @@ def compose_sf(options, images, grids):
     label_expected, pages_expected = sf_sources(out, waybill)
     if os.path.abspath(label_path) != label_expected or os.path.abspath(pages_path) != pages_expected or os.path.basename(out) != f'{waybill}-half-page.png':
         raise not_platform()
-    sheet, meta = compose_sheet(label, width_mm, height_mm, sheet_text(options), fit='native')
+    sheet, meta = compose_sheet(label, width_mm, height_mm, sheet_text(options), fit='native', start_pt=packing_start_pt(options))
     meta.update({'extraPages': extra, 'labelOrientation': 'upright', 'slip': 'sf-cloud-print'})
     return waybill, sheet, meta, {'courier': 'sf', 'class': 'sf-cloud-print', 'id': waybill}
 
@@ -1403,7 +1439,7 @@ def compose_jd(options):
         raise not_platform()
     if os.path.abspath(label_path) != sibling(out, f'{waybill}-label.pdf') or os.path.basename(out) != f'{waybill}-half-page.png':
         raise not_platform()
-    sheet, meta = compose_sheet(image, width_mm, height_mm, sheet_text(options), fit='fit-half')
+    sheet, meta = compose_sheet(image, width_mm, height_mm, sheet_text(options), fit='fit-half', start_pt=packing_start_pt(options))
     meta.update({'extraPages': extra, 'rasterizer': rasterizer, 'slip': 'jd-portal-pdf'})
     return waybill, sheet, meta, {'courier': 'jd', 'class': 'jd-portal-pdf', 'id': waybill}
 

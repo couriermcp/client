@@ -10,9 +10,15 @@ export const PYTHON_CANDIDATES = Object.freeze([
   '/usr/local/bin/python3',
 ]);
 
+export const WINDOWS_PYTHON_CANDIDATES = Object.freeze([
+  'python.exe',
+  'python',
+  'py',
+]);
+
 let cachedPython = null;
 
-export const isPythonCommand = cmd => typeof cmd === 'string' && /(?:^|\/)python3(?:\.\d+)?$/.test(cmd);
+export const isPythonCommand = cmd => typeof cmd === 'string' && /(?:^|[\\/])python3?(?:\.\d+)?(?:\.exe)?$|^py$/i.test(cmd);
 
 async function probeModules(cmd, modules, execImpl) {
   const code = modules.length ? modules.map(name => `import ${name}`).join(';') : 'import sys';
@@ -29,11 +35,12 @@ async function probeModules(cmd, modules, execImpl) {
  * Prefers COURIERMCP_PYTHON if set, otherwise the first candidate that has
  * Pillow + pypdf, then Pillow alone, then any working python3.
  */
-export async function resolvePython({execImpl = execFileAsync, env = process.env, candidates = PYTHON_CANDIDATES, useCache = execImpl === execFileAsync && env === process.env && candidates === PYTHON_CANDIDATES} = {}) {
+export async function resolvePython({execImpl = execFileAsync, env = process.env, platform = process.platform, candidates = null, useCache = execImpl === execFileAsync && env === process.env && candidates === null} = {}) {
   const override = typeof env?.COURIERMCP_PYTHON === 'string' ? env.COURIERMCP_PYTHON.trim() : '';
   if (override) return override;
   if (useCache && cachedPython) return cachedPython;
-  const list = [...new Set(candidates.filter(Boolean))];
+  const defaults = platform === 'win32' ? WINDOWS_PYTHON_CANDIDATES : PYTHON_CANDIDATES;
+  const list = [...new Set((candidates || defaults).filter(Boolean))];
   let withPil = null;
   let working = null;
   for (const cmd of list) {
