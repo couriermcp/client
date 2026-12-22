@@ -285,7 +285,7 @@ test('customer payload validation enforces HK mobile numbers', () => {
   for (const phone of ['31234567', '9123456', '+85291234567']) assert.throws(() => validateCustomerPayload({...ok, phone}));
 });
 
-test('`couriermcp pair` never prints pairing secrets with --json or a non-TTY stdout', async () => {
+test('`couriermcp pair` cleanly reports pair_removed and points to seller.couriermcp.com & agent link', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'cmcp-cli-'));
   try {
     await initConfig(dir, {apiKey: 'cmcp_live_testkey', apiUrl: 'http://127.0.0.1:1'});
@@ -293,7 +293,8 @@ test('`couriermcp pair` never prints pairing secrets with --json or a non-TTY st
       const result = await promisify(execFile)(process.execPath, [BIN, ...args, '--data-dir', dir]).then(r => ({...r, code: 0}), err => err);
       const output = `${result.stdout}${result.stderr}`;
       assert.equal(result.code, 1);
-      assert.match(output, /pairing_requires_tty/);
+      assert.match(output, /pair_removed/);
+      assert.match(output, /seller\.couriermcp\.com/);
       assert.equal(/cmpph_|#pair=/.test(output), false);
     }
   } finally {

@@ -31,7 +31,7 @@ CourierMCP treats every MCP-capable AI agent and automation workflow equally:
 | **Grok Bot** | `couriermcp setup --host grokbot` | Supported | [docs/grok-bot.html](https://couriermcp.com/docs/grok-bot.html) |
 | **Hermes Agent** | `couriermcp setup --host hermes` | Bearer / Config YAML | [docs/hermes.html](https://couriermcp.com/docs/hermes.html) |
 | **Meta Muse (WhatsApp & CLI)** | `couriermcp setup --host muse` | OAuth 2.1 Custom Connector | [docs/meta-muse.html](https://couriermcp.com/docs/meta-muse.html) |
-| **Mobile One-Off E2EE Links** | `couriermcp watch` + `couriermcp pair` | End-to-End Encrypted | [docs/ig-whatsapp-shop.html](https://couriermcp.com/docs/ig-whatsapp-shop.html) |
+| **Free Web Shop + Desktop Printer** | Browser (`seller.couriermcp.com`) + Windows `.exe` / macOS `.dmg` | Built-In E2EE | [shop-guide.html](https://couriermcp.com/shop-guide.html) |
 | **Local Web Order Helper** | `couriermcp desk` (`127.0.0.1:3782/desk`) | 100% Local | [setup.html](https://couriermcp.com/setup.html) |
 | **REST API / CLI / n8n** | `couriermcp serve` (`127.0.0.1:3781/api/v1/*`) | Loopback Only | [docs/rest-api-cli.html](https://couriermcp.com/docs/rest-api-cli.html) |
 
@@ -85,12 +85,9 @@ couriermcp agent link --label "My Remote AI"
 couriermcp agent token --label "Hermes Gateway"
 ```
 
-### Mobile One-Off E2EE Customer Links
+### Free Web Shop (Zero Terminal Needed)
 
-```bash
-couriermcp watch
-couriermcp pair   # Interactive TTY only; pair with https://couriermcp.com/send.html
-```
+Running an IG shop, FB/IG Live, or WhatsApp group buy? Open your free shop directly in your browser at **https://seller.couriermcp.com**, follow the [5-Step Guide](https://couriermcp.com/shop-guide.html), and pair the free **CourierMCP Desktop Printer** (Windows `.exe` / macOS `.dmg`).
 
 ---
 

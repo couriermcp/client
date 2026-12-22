@@ -12,8 +12,7 @@ import {buildHostSnippet, installHostConfig} from '../src/setup/host-setup.mjs';
 import {installServices, serviceStatus, uninstallServices} from '../src/setup/service.mjs';
 import {runClientUpdate} from '../src/setup/update.mjs';
 import {inspectLocalRetention, purgeLocalPii} from '../src/core/privacy.mjs';
-import {RelayWatcher, createPairing, listPhones, revokePhones} from '../src/core/watch.mjs';
-import {renderQrTerminal} from '../src/core/qr.mjs';
+import {RelayWatcher} from '../src/core/watch.mjs';
 import {createAgentLink, createAgentToken, listAgents, parseScopesArg, revokeAgent, revokeAllAgents} from '../src/core/agents.mjs';
 
 function parseArgs(argv) {
@@ -68,39 +67,16 @@ function logLine(event, fields = {}) {
   console.error(JSON.stringify({at: new Date().toISOString(), event, ...fields}));
 }
 
-// Pairing links carry a phone secret: show them only to a human at an interactive terminal.
+// Agent connection codes and tokens carry secrets: show them only to a human at an interactive terminal.
 function canShowPairingSecret(flags) {
   return !flags.json && Boolean(process.stdout.isTTY);
 }
 
-async function pairCommand({dataDir, flags}) {
-  const config = await loadConfig(dataDir);
-  if (!config.apiKey) throw Object.assign(new Error('Run `couriermcp login` first.'), {code: 'invalid_key'});
-  const engine = new CourierEngine({dataDir, config});
-  const watcher = await new RelayWatcher({dataDir, engine}).init();
-
-  if (flags.list) {
-    console.log(JSON.stringify({ok: true, phones: await listPhones({watcher})}, null, 2));
-    return;
-  }
-  if (flags.revoke) {
-    await revokePhones({watcher, phoneId: String(flags.revoke)});
-    console.log(JSON.stringify({ok: true, revoked: String(flags.revoke)}, null, 2));
-    return;
-  }
-  if (!canShowPairingSecret(flags)) {
-    throw Object.assign(new Error('Pairing QR codes are only shown in an interactive terminal (never with --json, pipes or MCP). Run `couriermcp pair` yourself in a terminal window.'), {code: 'pairing_requires_tty'});
-  }
-  if (flags.rotate) {
-    await revokePhones({watcher});
-    console.error('All previously paired phones were revoked.');
-  }
-  const label = typeof flags.label === 'string' ? flags.label : null;
-  const {url, expiresAt, phoneId} = await createPairing({watcher, label, webUrl: typeof flags['web-url'] === 'string' ? flags['web-url'] : undefined});
-  console.log(renderQrTerminal(url));
-  console.log(`\nScan with your phone camera (single use, expires ${new Date(expiresAt).toLocaleTimeString()}).`);
-  console.log('Keep this screen private. Do not paste this link into chats or AI assistants.');
-  console.log(`\n${url}\n\nphone: ${phoneId}`);
+async function pairCommand() {
+  throw Object.assign(
+    new Error('`couriermcp pair` (legacy send.html phone pairing) has been removed. Use https://seller.couriermcp.com for free shop management or `couriermcp agent link` to connect remote AI agents.'),
+    {code: 'pair_removed'},
+  );
 }
 
 async function agentCommand({dataDir, rest, flags}) {
@@ -578,7 +554,7 @@ async function main() {
     return;
   }
 
-  if (cmd === 'pair') return pairCommand({dataDir, flags});
+  if (cmd === 'pair') return pairCommand();
   if (cmd === 'watch') return watchCommand({dataDir, flags});
   if (cmd === 'products') return productsCommand({dataDir, rest, flags});
   if (cmd === 'agent') return agentCommand({dataDir, rest, flags});
@@ -613,11 +589,8 @@ Usage:
                                         Run loopback REST API + Streamable HTTP MCP (127.0.0.1:3781)
   couriermcp desk                       Run Web Order Helper for IG/WhatsApp shops (127.0.0.1:3782)
   couriermcp status                     Show local health & carrier session expiry
-  couriermcp pair [--label NAME] [--rotate] [--web-url URL]
-                                        Show a single-use phone pairing QR (interactive terminal only)
-  couriermcp pair --list | --revoke ID  List or revoke paired phones
   couriermcp watch [--interval 3000] [--no-ws] [--replace-key]
-                                        Receive one-off link orders & phone requests (outbound only)
+                                        Keep shop PC online for Remote MCP & AI single-use order links (outbound only)
   couriermcp draft --carrier sf|jd ...  Create a single-use shipment draft preview (--to-point CODE for SF HK locker/station)
   couriermcp sf-points [search] <query> [--code CODE] [--district DIST] [--type locker|station|cvs|partner]
                                         Search Hong Kong SF Express Smart Lockers, SF Stations, CVS & partner pickup points

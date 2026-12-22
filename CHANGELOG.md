@@ -2,6 +2,16 @@
 
 All notable changes to `@couriermcp/client` are documented in this file.
 
+## [1.4.0] - 2026-12-23
+
+### Added
+- **CourierMCP Free Web Shop & Desktop Printer 1.4.0 Ecosystem**:
+  - Native Windows printing support, vector packing-slip checkboxes, large-print mode, and in-process integration for **CourierMCP Desktop Printer** (Windows Setup/Portable `.exe` & Apple-notarized macOS Apple Silicon / Intel `.dmg` with bundled standalone Python + Noto Sans CJK HK font).
+  - Live Chinese & English Hong Kong address lookup support via HK Government ALS.
+
+### Changed
+- **Removed Legacy Phone Pairing (`couriermcp pair` / `send.html`)**: `couriermcp pair` now exits cleanly with `pair_removed` directing shop owners to the free web shop (`https://seller.couriermcp.com`) and remote AI users to `couriermcp agent link`. `couriermcp watch`, Remote MCP (`https://api.couriermcp.com/mcp`), `couriermcp_create_order_link` (`order.html`), local MCP, REST API, CLI, and Desktop Printer workflows remain 100% intact.
+
 ## [1.3.0] - 2026-12-22
 
 ### Added
