@@ -295,11 +295,16 @@ async function draftCommand({dataDir, flags}) {
   const engine = new CourierEngine({dataDir});
   const carrier = String(flags.carrier || '').toLowerCase();
   if (carrier !== 'sf' && carrier !== 'jd') {
-    throw Object.assign(new Error('Usage: couriermcp draft --carrier sf|jd --to-name NAME --to-phone PHONE --to-address ADDR [--pay sender|receiver|monthly|cash] [--weight KG] [--cargo NAME] [--reference REF]'), {code: 'validation_error'});
+    throw Object.assign(new Error('Usage: couriermcp draft --carrier sf|jd --to-name NAME --to-phone PHONE (--to-address ADDR | --to-point CODE) [--pay sender|receiver|monthly|cash] [--weight KG] [--cargo NAME] [--reference REF]'), {code: 'validation_error'});
   }
   const items = typeof flags.items === 'string'
     ? flags.items.split(',').map(s => s.trim()).filter(Boolean)
     : undefined;
+  const toPoint = typeof flags['to-point'] === 'string'
+    ? flags['to-point'].trim()
+    : typeof flags['pickup-point'] === 'string'
+      ? flags['pickup-point'].trim()
+      : '';
   const input = {
     carrier,
     ...(flags.pay ? {payMethod: String(flags.pay)} : {}),
@@ -313,9 +318,22 @@ async function draftCommand({dataDir, flags}) {
       phone: String(flags['to-phone'] || ''),
       address: String(flags['to-address'] || ''),
       ...(flags['to-district'] ? {district: String(flags['to-district'])} : {}),
+      ...(toPoint ? {pickupPointCode: toPoint} : {}),
     },
   };
   const result = await engine.draftShipment(input, {source: 'cli'});
+  console.log(JSON.stringify({ok: true, result}, null, 2));
+}
+
+async function sfPointsCommand({dataDir, rest, flags}) {
+  const engine = new CourierEngine({dataDir});
+  const sub = rest[0] === 'search' ? rest.slice(1) : rest;
+  const query = typeof flags.query === 'string' ? flags.query : sub.join(' ').trim();
+  const code = typeof flags.code === 'string' ? flags.code.trim() : '';
+  const district = typeof flags.district === 'string' ? flags.district.trim() : '';
+  const type = typeof flags.type === 'string' ? flags.type.trim() : 'all';
+  const limit = flags.limit != null ? Number(flags.limit) : 10;
+  const result = await engine.searchSfPoints({code, query, district, type, limit});
   console.log(JSON.stringify({ok: true, result}, null, 2));
 }
 
@@ -566,6 +584,7 @@ async function main() {
   if (cmd === 'agent') return agentCommand({dataDir, rest, flags});
   if (cmd === 'auth') return authCommand({dataDir, rest, flags});
   if (cmd === 'draft') return draftCommand({dataDir, flags});
+  if (cmd === 'sf-points') return sfPointsCommand({dataDir, rest, flags});
   if (cmd === 'commit') return commitCommand({dataDir, rest, flags});
   if (cmd === 'track') return trackCommand({dataDir, rest, flags});
   if (cmd === 'cancel') return cancelCommand({dataDir, rest, flags});
@@ -599,7 +618,9 @@ Usage:
   couriermcp pair --list | --revoke ID  List or revoke paired phones
   couriermcp watch [--interval 3000] [--no-ws] [--replace-key]
                                         Receive one-off link orders & phone requests (outbound only)
-  couriermcp draft --carrier sf|jd ...  Create a single-use shipment draft preview (--json)
+  couriermcp draft --carrier sf|jd ...  Create a single-use shipment draft preview (--to-point CODE for SF HK locker/station)
+  couriermcp sf-points [search] <query> [--code CODE] [--district DIST] [--type locker|station|cvs|partner]
+                                        Search Hong Kong SF Express Smart Lockers, SF Stations, CVS & partner pickup points
   couriermcp commit --draft <draftId>   Commit a confirmed draftId to book the parcel
   couriermcp track <waybillNo>          Track a waybill (auto-detects SF / JD)
   couriermcp cancel <waybillNo>         Create a cancel preview (use --commit <id> to confirm)

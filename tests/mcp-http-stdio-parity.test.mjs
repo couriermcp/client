@@ -96,8 +96,8 @@ test('initialize includes SERVER_INSTRUCTIONS and negotiates both 2025-06-18 and
   assert.equal(JSON.parse(marchCall.result.content[0].text).rev, 1);
 });
 
-test('all 24 MCP tools expose valid annotations matching read-only vs destructive semantics', () => {
-  assert.equal(MCP_TOOLS.length, 24);
+test('all 25 MCP tools expose valid annotations matching read-only vs destructive semantics', () => {
+  assert.equal(MCP_TOOLS.length, 25);
   for (const tool of MCP_TOOLS) {
     assert.ok(tool.annotations && typeof tool.annotations === 'object', `${tool.name} missing annotations`);
     for (const hint of ['readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint']) {
@@ -590,7 +590,7 @@ test('Streamable HTTP /mcp: sessions, DELETE 204, unknown 404, GET 405, Accept 4
       body: JSON.stringify({jsonrpc: '2.0', id: 2, method: 'tools/list'}),
     });
     assert.equal(toolsList.status, 200);
-    assert.equal(JSON.parse(toolsList.body).result.tools.length, 24);
+    assert.equal(JSON.parse(toolsList.body).result.tools.length, 25);
 
     // DELETE /mcp terminates session with 204 and cleans up actions
     const del = await rawHttp({

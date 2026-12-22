@@ -152,12 +152,16 @@ const DESK_JS = `(() => {
       grid.className = 'grid';
       const nameF = makeField('收件人姓名 *', o.recipient.name || '');
       const phoneF = makeField('香港電話 (8位) *', o.recipient.phone || '');
+      const pointF = makeField('順豐自取點編號（選填，如 H852BB86P / 852M）', o.recipient.pickupPointCode || '');
       const distF = makeField('香港 18 區（可留空自動辨識）', o.recipient.district || '');
-      const addrF = makeField('詳細地址 *', o.recipient.address || '');
+      const addrF = makeField('詳細地址（填了自取點可留空）', o.recipient.address || '');
       const weightF = makeField('重量 (kg)', '1', 'number', {step: '0.1', min: '0.1', max: '70'});
       const cargoF = makeField('貨品名稱', o.items.join(', ') || '一般包裹');
       const remarkF = makeField('備註（選填）', '');
-      grid.append(nameF.wrap, phoneF.wrap, distF.wrap, addrF.wrap, weightF.wrap, cargoF.wrap, remarkF.wrap);
+      const pointHint = document.createElement('div');
+      pointHint.className = 'warn';
+      pointF.wrap.append(pointHint);
+      grid.append(nameF.wrap, phoneF.wrap, pointF.wrap, distF.wrap, addrF.wrap, weightF.wrap, cargoF.wrap, remarkF.wrap);
       card.append(grid);
 
       if (o.warnings.length) {
@@ -194,13 +198,36 @@ const DESK_JS = `(() => {
       let committing = false;
       let lockedUncertain = false;
 
-      const cardInputs = [nameF.inp, phoneF.inp, distF.inp, addrF.inp, weightF.inp, cargoF.inp, remarkF.inp];
+      const cardInputs = [nameF.inp, phoneF.inp, pointF.inp, distF.inp, addrF.inp, weightF.inp, cargoF.inp, remarkF.inp];
       function setInputsDisabled(disabled) {
         for (const inp of cardInputs) inp.disabled = disabled;
       }
 
+      let pointSearchTimer = null;
+      pointF.inp.addEventListener('input', () => {
+        if (pointSearchTimer) clearTimeout(pointSearchTimer);
+        const raw = pointF.inp.value.trim();
+        if (!raw || carrierEl.value !== 'sf') {
+          pointHint.textContent = '';
+          return;
+        }
+        pointSearchTimer = setTimeout(async () => {
+          try {
+            const isCode = /^(?:H852[A-Z0-9]{4,8}|852[A-Z][A-Z0-9]{0,8})$/i.test(raw);
+            const r = await postJson('/desk/sf-points/search', isCode ? {code: raw.toUpperCase()} : {query: raw, limit: 3});
+            if (!r.ok || !r.result || !Array.isArray(r.result.points) || !r.result.points.length) {
+              pointHint.textContent = isCode ? '靜態目錄未找到此點碼（建立草稿時將即時向順豐核對）' : '';
+              return;
+            }
+            const top = r.result.points[0];
+            pointHint.textContent = top.serviceCode + ' · ' + top.name + (top.restricted ? '（⚠️只供住戶／指定人士）' : '');
+          } catch {}
+        }, 300);
+      });
+
       function readCardSnapshot() {
         const itemsList = cargoF.inp.value.split(',').map(s => s.trim()).filter(Boolean);
+        const pointCode = pointF.inp.value.trim().toUpperCase();
         return {
           carrier: carrierEl.value,
           payMethod: payEl.value,
@@ -213,6 +240,7 @@ const DESK_JS = `(() => {
             phone: phoneF.inp.value.trim(),
             district: distF.inp.value.trim() || undefined,
             address: addrF.inp.value.trim(),
+            ...(pointCode ? {pickupPointCode: pointCode} : {}),
           },
         };
       }
@@ -266,8 +294,10 @@ const DESK_JS = `(() => {
         }
         activeDraft = {draft: j.result, snapshot, rev: draftRev};
         const quoteHkd = j.result.quote && j.result.quote.amountHkd != null ? ('HK$' + j.result.quote.amountHkd) : '（網頁表單／待快遞確認）';
+        const pt = j.result.summary && j.result.summary.pickupPoint ? j.result.summary.pickupPoint : null;
+        const ptLabel = pt ? (' · 自取點：' + pt.serviceCode + ' ' + pt.name + (pt.restricted ? '（⚠️只供住戶／指定人士）' : '')) : '';
         statusBox.className = 'ok';
-        statusBox.textContent = '草稿已就緒：' + j.result.draftId + ' · 快遞：' + j.result.carrier.toUpperCase() + ' · 估價：' + quoteHkd + '（尚未落單，請核對後按「確認落單」）';
+        statusBox.textContent = '草稿已就緒：' + j.result.draftId + ' · 快遞：' + j.result.carrier.toUpperCase() + ptLabel + ' · 估價：' + quoteHkd + '（尚未落單，請核對後按「確認落單」）';
         commitBtn.disabled = false;
       });
 
@@ -338,6 +368,8 @@ const DESK_JS = `(() => {
             phone: pending.snapshot.recipient.phone,
             district: pending.snapshot.recipient.district || '',
             address: pending.snapshot.recipient.address,
+            ...(pending.snapshot.recipient.pickupPointCode ? {pickupPointCode: pending.snapshot.recipient.pickupPointCode} : {}),
+            ...(pending.draft.summary && pending.draft.summary.pickupPoint ? {pickupPoint: pending.draft.summary.pickupPoint} : {}),
           },
           remark: pending.snapshot.remark || null,
         };
@@ -528,6 +560,16 @@ export async function startLocalDeskServer({engine, port = 3782}) {
     if (req.method === 'POST' && url.pathname === '/desk/parse') {
       const orders = parseLocalChatOrders(body.rawText || '');
       sendJson(res, 200, {ok: true, orders});
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/desk/sf-points/search') {
+      try {
+        const result = await engine.searchSfPoints(body);
+        sendJson(res, 200, {ok: true, result});
+      } catch (err) {
+        sendJson(res, err.httpStatus || 400, {ok: false, error: {code: err.code || 'search_failed', message: err.message}});
+      }
       return;
     }
 

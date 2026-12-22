@@ -7,6 +7,7 @@ import {executeLocalHttpRequest} from './http-exec.mjs';
 import {acquireRefreshedLock, withLocalLock} from './locks.mjs';
 import {extractResponseTlvs, sealLocalPacket} from './packet-sealer.mjs';
 import {ProductsStore} from './products-store.mjs';
+import {looksLikeSfPickupForJd, normalizeSfPointCode} from './sf-points-guard.mjs';
 import {LocalSafetyStore, isPendingPreview, jobKey, recoverInterruptedJobs} from './store.mjs';
 import {WorkerClient} from './worker-client.mjs';
 import {createActionManager} from '../auth/action-manager.mjs';
@@ -33,6 +34,11 @@ const BLOCKED_PREPARE_STATES = new Set([
   'slot_unavailable',
   'product_unavailable',
   'prepare_failed',
+  'unknown_pickup_point',
+  'pickup_point_invalid',
+  'ambiguous_pickup_point',
+  'pickup_point_mismatch',
+  'pickup_point_unroutable',
 ]);
 const WEB_PAGE_STOPS = new Set([
   'web_page_changed',
@@ -765,7 +771,8 @@ export class CourierEngine {
       packingListText,
       packingSha256,
       reference: shipment.reference || draft.reference || null,
-      recipient: {name: recipient.name || null, district: recipient.district || null},
+      pickupPoint: draft.summary?.pickupPoint || null,
+      recipient: {name: recipient.name || null, district: draft.summary?.pickupPoint?.hkDistrict18 || recipient.district || null},
       state: 'queued',
       addedAt: new Date().toISOString(),
     };
@@ -787,6 +794,7 @@ export class CourierEngine {
   }
 
   batchItemView(item, {redact = false} = {}) {
+    const pt = item.pickupPoint || null;
     return {
       itemId: item.itemId,
       carrier: item.carrier,
@@ -796,7 +804,12 @@ export class CourierEngine {
       quoteHkd: item.quoteHkd ?? null,
       waybillNo: item.waybillNo || null,
       error: item.error || null,
-      recipient: {name: redact ? maskName(item.recipient?.name) : item.recipient?.name || null, district: item.recipient?.district || null},
+      recipient: {
+        name: redact ? maskName(item.recipient?.name) : item.recipient?.name || null,
+        district: item.recipient?.district || null,
+        ...(pt ? {deliveryMode: 'self_pickup'} : {}),
+        ...(!redact && pt ? {pickupPointCode: pt.serviceCode, pickupPointName: pt.name} : {}),
+      },
     };
   }
 
@@ -1072,7 +1085,9 @@ export class CourierEngine {
           appointmentNo: row.appointmentNo,
           items: item?.packing || [],
           ...(item?.packingListText != null ? {packingListText: item.packingListText} : {}),
-          recipient: item?.shipment?.recipient || null,
+          recipient: item?.shipment?.recipient
+            ? {...item.shipment.recipient, ...(item.pickupPoint ? {pickupPoint: item.pickupPoint} : {})}
+            : null,
           reference: row.reference,
           remark: item?.shipment?.remark || null,
           freshLabel: row.carrier !== 'jd',
@@ -1104,6 +1119,28 @@ export class CourierEngine {
         err.code = 'validation_error';
         throw err;
       }
+      if (carrier === 'jd') {
+        const guard = looksLikeSfPickupForJd(input.recipient);
+        if (guard.blocked) {
+          throw codeError('jd_sf_pickup_point_unsupported', {
+            carrier: 'jd',
+            notSent: true,
+            ...(guard.code ? {pickupPointCode: guard.code} : {}),
+          });
+        }
+      }
+      const rawRecipient = normalizePartyPhone(input.recipient);
+      const rawPointCode = rawRecipient && typeof rawRecipient === 'object'
+        ? String(rawRecipient.pickupPointCode || rawRecipient.serviceCode || rawRecipient.pointCode || '').trim()
+        : '';
+      const normalizedPointCode = rawPointCode ? (normalizeSfPointCode(rawPointCode) || rawPointCode.toUpperCase()) : '';
+      const cleanRecipient = rawRecipient && typeof rawRecipient === 'object'
+        ? {...rawRecipient, ...(normalizedPointCode ? {pickupPointCode: normalizedPointCode} : {})}
+        : rawRecipient;
+      const hasDest = Boolean(String(cleanRecipient?.address || '').trim() || String(cleanRecipient?.pickupPointCode || '').trim());
+      if (!hasDest) {
+        throw codeError('validation_error', {missing: ['recipient.address']});
+      }
       const rawRef = input.reference && String(input.reference).trim() ? String(input.reference).trim() : null;
       const effectiveReference = rawRef || (carrier === 'sf' ? mintSfAutoReference() : null);
       if (effectiveReference) {
@@ -1122,7 +1159,7 @@ export class CourierEngine {
         ...input,
         ...(effectiveReference ? {reference: effectiveReference} : {}),
         payMethod: normalizedPayMethod,
-        recipient: normalizePartyPhone(input.recipient),
+        recipient: cleanRecipient,
         sender: {...config.sender, ...senderPatch},
         monthlyAccount: input.monthlyAccount || (carrier === 'sf' ? config.sf.monthlyAccount : config.jd.monthlyAccount),
       };
@@ -1213,6 +1250,7 @@ export class CourierEngine {
       }
 
       // Security invariant: pasted-chat drafts from /desk NEVER auto-commit.
+      let autoReservedHkd = null;
       if (auto) {
         if (existingPreview.source === 'desk_chat') {
           throw codeError('desk_chat_cannot_auto_commit');
@@ -1236,6 +1274,7 @@ export class CourierEngine {
           estimatedHkd: quoted,
           autoLimits: config.autoLimits,
         });
+        autoReservedHkd = quoted;
       }
 
       const claimed = await this.safety.beginPreview(draftId, 'draft');
@@ -1275,11 +1314,26 @@ export class CourierEngine {
         const traderCode = result?.traderCode || workerPrepared?.traderCode || null;
         const jobRef = reference || (waybillNo ? `${carrier}:${waybillNo}` : null);
         const computedJobKey = jobRef ? jobKey(carrier, jobRef) : null;
-        const isSfWaybillPending = carrier === 'sf' && !waybillNo && Boolean(appointmentNo)
-          && result?.state !== 'book_rejected' && result?.state !== 'book_uncertain';
+        const rawState = result?.state || null;
+        const isCommitRefusal = result?.books === false
+          || (!waybillNo && !appointmentNo && rawState && !['created', 'created_waybill_pending', 'book_rejected', 'book_uncertain'].includes(rawState));
+        const isSfWaybillPending = !isCommitRefusal && carrier === 'sf' && !waybillNo && Boolean(appointmentNo)
+          && rawState !== 'book_rejected' && rawState !== 'book_uncertain';
 
         let normalizedResult = waybillNo && !result?.waybillNo ? {...result, waybillNo} : {...(result || {})};
-        if (isSfWaybillPending) {
+        if (isCommitRefusal) {
+          normalizedResult = {
+            ...normalizedResult,
+            state: 'book_rejected',
+            books: false,
+            reason: normalizedResult.reason || rawState || 'commit_refused',
+            ...(computedJobKey ? {jobKey: computedJobKey} : {}),
+          };
+          if (autoReservedHkd != null) {
+            await this.safety.releaseAutoCommit({estimatedHkd: autoReservedHkd, parcels: 1}).catch(() => {});
+            autoReservedHkd = null;
+          }
+        } else if (isSfWaybillPending) {
           normalizedResult = {
             ...normalizedResult,
             waybillNo: null,
@@ -1296,12 +1350,21 @@ export class CourierEngine {
         }
 
         if (jobRef) {
-          if (result?.state === 'book_rejected') {
+          if (isCommitRefusal) {
+            await this.safety.saveJob(carrier, jobRef, {
+              state: 'failed_safe',
+              error: normalizedResult.reason || 'commit_refused',
+            });
+          } else if (rawState === 'book_rejected') {
+            if (autoReservedHkd != null) {
+              await this.safety.releaseAutoCommit({estimatedHkd: autoReservedHkd, parcels: 1}).catch(() => {});
+              autoReservedHkd = null;
+            }
             await this.safety.saveJob(carrier, jobRef, {
               state: 'book_rejected',
               error: result.reason || result.message || 'book_rejected',
             });
-          } else if (result?.state === 'book_uncertain') {
+          } else if (rawState === 'book_uncertain') {
             await this.safety.saveJob(carrier, jobRef, {
               state: 'book_uncertain',
               error: result.reason || result.message || 'book_uncertain',
@@ -1327,9 +1390,13 @@ export class CourierEngine {
         }
 
         const out = {result: normalizedResult, notice, plan};
-        await this.safety.completePreview(draftId, 'committed', out);
+        await this.safety.completePreview(draftId, isCommitRefusal ? 'failed_before_send' : 'committed', out);
         return out;
       } catch (err) {
+        if (!err?.carrierContacted && autoReservedHkd != null) {
+          await this.safety.releaseAutoCommit({estimatedHkd: autoReservedHkd, parcels: 1}).catch(() => {});
+          autoReservedHkd = null;
+        }
         // Once the carrier may have seen the booking, the reference is permanently locked.
         // Failures before any carrier step (429, Worker 5xx, egress block) are safe to retry.
         if (reference) {
@@ -1706,6 +1773,18 @@ export class CourierEngine {
 
   async resolveHkDistrict(address) {
     return this.runStepMachine('/v1/address/resolve-hk', {address});
+  }
+
+  async searchSfPoints({code = '', query = '', district = '', type = 'all', limit = 10} = {}) {
+    const wc = await this.workerClient();
+    const {data} = await wc.post('/v1/sf/points/search', {
+      ...(code ? {code: String(code).slice(0, 24)} : {}),
+      ...(query ? {query: String(query).slice(0, 100)} : {}),
+      ...(district ? {district: String(district).slice(0, 40)} : {}),
+      ...(type ? {type: String(type).slice(0, 16)} : {}),
+      ...(limit != null ? {limit: Number(limit)} : {}),
+    });
+    return data?.result || {updatedAt: '', total: 0, points: []};
   }
 
   // Ergonomic aliases matching courier-mcp naming

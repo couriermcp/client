@@ -12,6 +12,7 @@ export const CLIENT_VERSION = pkg.version;
 export const CLIENT_CAPABILITIES = [
   'sf.qr',
   'sf.door',
+  'sf.pickup.v1',
   'jd.app.seal',
   'jd.web',
   'print.half_a4',

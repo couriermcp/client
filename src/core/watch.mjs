@@ -12,7 +12,8 @@ import {normalizeHkDistrict} from './hk-district.mjs';
 import {acquireRefreshedLock, withLocalLock, withLocalLockRetry} from './locks.mjs';
 import {runtimePaths} from './paths.mjs';
 import {purgeLocalPii} from './privacy.mjs';
-import {MCP_CAP, RemoteMcpHost, toolError} from './remote-mcp.mjs';
+import {MCP_CAP, RemoteMcpHost, SF_PICKUP_CAP, toolError} from './remote-mcp.mjs';
+import {normalizeSfPointCode} from './sf-points-guard.mjs';
 import {resolveJdBookChannel} from '../carriers/jd-web.mjs';
 import {PrintJournal} from '../print/paper-guard.mjs';
 import {createHalfPagePrinter} from '../print/pipeline.mjs';
@@ -48,14 +49,36 @@ export function validateCustomerPayload(payload) {
   if (!payload || payload.v !== 1) throw codeError('decrypt_failed', 'Unsupported order payload version.');
   if (!text(payload.name, 60)) throw codeError('decrypt_failed', 'Recipient name is missing.');
   if (typeof payload.phone !== 'string' || !HK_PHONE_RE.test(payload.phone)) throw codeError('decrypt_failed', 'Recipient phone must be an 8-digit HK mobile number.');
-  if (!text(payload.district, 40)) throw codeError('decrypt_failed', 'District is missing.');
-  if (!text(payload.address, 300)) throw codeError('decrypt_failed', 'Address is missing.');
+  const rawMode = payload.deliveryMode == null ? null : String(payload.deliveryMode).trim();
+  if (rawMode != null && rawMode !== 'door' && rawMode !== 'self_pickup') throw codeError('decrypt_failed', 'Unsupported deliveryMode.');
+  const rawCode = payload.pickupPointCode == null ? '' : String(payload.pickupPointCode).trim();
+  let pickupPointCode = null;
+  if (rawCode) {
+    if (rawCode.length > 24) throw codeError('decrypt_failed', 'Pickup point code is too long.');
+    const normalized = normalizeSfPointCode(rawCode);
+    if (!normalized) throw codeError('decrypt_failed', 'Invalid SF pickup point code.');
+    pickupPointCode = normalized;
+  }
+  const deliveryMode = rawMode || (pickupPointCode ? 'self_pickup' : 'door');
+  if (deliveryMode === 'self_pickup' && !pickupPointCode) {
+    throw codeError('decrypt_failed', 'Self-pickup orders require a valid pickupPointCode.');
+  }
+  if (deliveryMode === 'door') {
+    if (!text(payload.district, 40)) throw codeError('decrypt_failed', 'District is missing.');
+    if (!text(payload.address, 300)) throw codeError('decrypt_failed', 'Address is missing.');
+  } else {
+    if (payload.district != null && (typeof payload.district !== 'string' || payload.district.length > 40)) throw codeError('decrypt_failed', 'District is invalid.');
+    if (payload.address != null && (typeof payload.address !== 'string' || payload.address.length > 300)) throw codeError('decrypt_failed', 'Address is too long.');
+  }
   if (payload.remark != null && (typeof payload.remark !== 'string' || payload.remark.length > 300)) throw codeError('decrypt_failed', 'Remark is too long.');
+  const districtRaw = typeof payload.district === 'string' ? payload.district.trim() : '';
   return {
     name: payload.name.trim(),
     phone: payload.phone,
-    district: normalizeHkDistrict(payload.district.trim()) || payload.district.trim(),
-    address: payload.address.trim(),
+    district: districtRaw ? (normalizeHkDistrict(districtRaw) || districtRaw) : '',
+    address: typeof payload.address === 'string' ? payload.address.trim() : '',
+    deliveryMode,
+    ...(pickupPointCode ? {pickupPointCode} : {}),
     remark: payload.remark ? payload.remark.trim() : '',
     submittedAt: Number.isFinite(payload.submittedAt) ? payload.submittedAt : null,
   };
@@ -65,9 +88,9 @@ export function validateCustomerPayload(payload) {
  * Auto-print gate, decided entirely on this PC. Every check must pass:
  * 1. local config approvalMode === 'auto'   2. HMAC-verified link.autoPrintRequested
  * 3. creating phone not revoked              4. quote present (caps are enforced at commit)
- * 5. carrier session fresh AND printer ready
+ * 5. carrier session fresh AND printer ready 6. pickup point is NOT restricted-access
  */
-export function evaluateAutoGate({config, job, keys, quote, sessionActive, printerReady}) {
+export function evaluateAutoGate({config, job, keys, quote, sessionActive, printerReady, pickupPoint = null}) {
   const reasons = [];
   if (config?.approvalMode !== 'auto') reasons.push('approval_mode_confirm_each');
   if (job?.link?.autoPrintRequested !== true) reasons.push('link_did_not_request_auto');
@@ -75,6 +98,7 @@ export function evaluateAutoGate({config, job, keys, quote, sessionActive, print
   if (quoteAmountHkd(quote) == null) reasons.push('quote_missing');
   if (!sessionActive) reasons.push('carrier_session_inactive');
   if (!printerReady) reasons.push('printer_not_ready');
+  if ((pickupPoint || job?.pickupPoint)?.restricted === true) reasons.push('restricted_pickup_point');
   return {ok: reasons.length === 0, reasons};
 }
 
@@ -366,7 +390,7 @@ export class RelayWatcher {
         shopName: config.shopName || '',
         ...(this.replaceKeyPending ? {replaceKey: true} : {}),
       },
-      caps: [MCP_CAP],
+      caps: [MCP_CAP, SF_PICKUP_CAP],
       clientVersion: CLIENT_VERSION,
     };
   }
@@ -555,7 +579,21 @@ export class RelayWatcher {
     if (job.envelope) {
       try {
         const p = validateCustomerPayload(await this.decryptOrder(job));
-        recipient = {name: p.name, phone: p.phone, district: p.district};
+        const verifiedPt = job.pickupPoint || null;
+        recipient = {
+          name: p.name,
+          phone: p.phone,
+          district: verifiedPt?.hkDistrict18 || p.district,
+          ...(verifiedPt ? {
+            deliveryMode: 'self_pickup',
+            pickupPointCode: verifiedPt.serviceCode,
+            pickupPointName: verifiedPt.name,
+            restricted: Boolean(verifiedPt.restricted),
+          } : p.pickupPointCode ? {
+            deliveryMode: 'self_pickup',
+            pickupPointCode: p.pickupPointCode,
+          } : {}),
+        };
       } catch { /* rejected or unreadable envelope */ }
     }
     const payload = {
@@ -648,7 +686,13 @@ export class RelayWatcher {
       weightKg: grams ? grams / 1000 : undefined,
       cargoName,
       remark: payload.remark || undefined,
-      recipient: {name: payload.name, phone: payload.phone, address: payload.address, district: payload.district},
+      recipient: {
+        name: payload.name,
+        phone: payload.phone,
+        address: payload.address,
+        district: payload.district,
+        ...(payload.pickupPointCode ? {pickupPointCode: payload.pickupPointCode} : {}),
+      },
       items: items.map(item => ({name: item.name, qty: item.qty})),
     };
   }
@@ -681,6 +725,7 @@ export class RelayWatcher {
     try {
       const draft = await this.engine.draftShipment(this.shipmentInput(job, payload, config), {source: 'relay'});
       job.quoteHkd = quoteAmountHkd(draft.quote);
+      job.pickupPoint = draft.summary?.pickupPoint || null;
       return {draft, sessionActive};
     } catch (err) {
       if (err.code === 'lock_busy') {
@@ -711,6 +756,7 @@ export class RelayWatcher {
     const gate = evaluateAutoGate({
       config, job, keys: this.keys, quote: drafted.draft.quote,
       sessionActive: drafted.sessionActive, printerReady: await this.printerReady(),
+      pickupPoint: job.pickupPoint || drafted.draft.summary?.pickupPoint || null,
     });
     if (!gate.ok) {
       await this.setState(job, 'awaiting_confirmation', {gateReasons: gate.reasons});
@@ -777,9 +823,9 @@ export class RelayWatcher {
       await this.setState(job, err.carrierContacted ? 'book_uncertain' : 'failed_safe', {error: err.code || 'commit_failed'});
       return;
     }
-    if (result?.state === 'book_rejected') {
+    if (result?.books === false || result?.state === 'book_rejected' || result?.state === 'failed_safe') {
       await releaseQuota();
-      await this.setState(job, 'failed_safe', {error: result.reason || result.message || 'book_rejected'});
+      await this.setState(job, 'failed_safe', {error: result.reason || result.message || result.state || 'book_rejected'});
       return;
     }
     if (result?.state === 'book_uncertain') {
@@ -807,7 +853,9 @@ export class RelayWatcher {
     } catch { /* print without the recipient block */ }
     const outcome = await this.printWaybill({
       linkId: job.linkId, carrier: job.carrier, waybillNo: job.waybillNo, appointmentNo: job.appointmentNo || null,
-      items: job.link.items, recipient: payload, remark: payload?.remark || null, reference: `link:${job.linkId}`, allowReprint,
+      items: job.link.items,
+      recipient: payload ? {...payload, ...(job.pickupPoint ? {pickupPoint: job.pickupPoint} : {})} : null,
+      remark: payload?.remark || null, reference: `link:${job.linkId}`, allowReprint,
     });
     job.print = {...job.print, ...outcome};
     if (outcome.state === 'printed') {

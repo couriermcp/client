@@ -46,7 +46,8 @@ test('local MCP: all Phase B tools, 5 resources and 4 prompts are advertised', a
     const names = (await rpc(ctx.engine, 'tools/list')).result.tools.map(tool => tool.name);
     for (const name of PHASE_B_LOCAL) assert.ok(names.includes(name), name);
     assert.equal(new Set(names).size, names.length);
-    assert.equal(MCP_TOOLS.length, 24);
+    assert.equal(MCP_TOOLS.length, 25);
+    assert.ok(names.includes('couriermcp_sf_search_points'));
     assert.deepEqual((await rpc(ctx.engine, 'resources/list')).result.resources.map(row => row.uri), [
       'couriermcp://status', 'couriermcp://config', 'couriermcp://schema/sf', 'couriermcp://schema/jd', 'couriermcp://batch/queue',
     ]);

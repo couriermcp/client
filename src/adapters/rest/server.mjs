@@ -68,6 +68,7 @@ export function openApiSpec(port = 3781) {
       '/health': {get: {summary: 'Basic local server health'}},
       '/api/v1/status': {get: {summary: 'Health, approvalMode, update state & session expiry status'}},
       '/api/v1/address/resolve-hk': {post: {summary: 'Resolve Hong Kong 18-district'}},
+      '/api/v1/sf/points/search': {post: {summary: 'Search Hong Kong SF Express Smart Lockers, SF Stations, CVS & partner pickup points'}},
       '/api/v1/shipments/draft': {post: {summary: 'Create single-use shipment draft preview'}},
       '/api/v1/shipments/commit': {post: {summary: 'Commit a draftId to book shipment'}},
       '/api/v1/shipments/track': {post: {summary: 'Track waybill, events, order or list'}},
@@ -368,6 +369,12 @@ export async function startLocalApiServer({
         const body = await readJsonBody(req, REST_MAX_BODY_BYTES);
         res.writeHead(200);
         res.end(JSON.stringify({ok: true, ...(await engine.resolveHkDistrict(body.address))}));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/v1/sf/points/search') {
+        const body = await readJsonBody(req, REST_MAX_BODY_BYTES);
+        res.writeHead(200);
+        res.end(JSON.stringify({ok: true, result: await engine.searchSfPoints(body)}));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/v1/shipments/draft') {

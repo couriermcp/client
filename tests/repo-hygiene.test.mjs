@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {readdirSync, readFileSync, statSync} from 'node:fs';
+import {existsSync, readdirSync, readFileSync, statSync} from 'node:fs';
 import {dirname, join, relative, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
@@ -70,4 +70,23 @@ test('repo hygiene: zero Python bytecode caches in client/src or npm pack tarbal
   assert.ok(packedPaths.length >= 10, 'expected packed files in npm pack output');
   const bad = packedPaths.filter(p => p.includes('__pycache__') || p.endsWith('.pyc') || p.endsWith('.DS_Store'));
   assert.deepEqual(bad, []);
+});
+
+test('repo hygiene: zero reversing references, carrier secrets, or internal worker tokens in sibling public web/', () => {
+  const webRoot = resolve(CLIENT_ROOT, '..', 'web');
+  if (!existsSync(webRoot)) return;
+  const files = walk(webRoot).filter(f => /\.(?:html|js|mjs|css|json|md|txt|sh|ps1)$/i.test(f));
+  assert.ok(files.length >= 10, 'expected web files');
+  const webForbidden = FORBIDDEN_PATTERNS.filter(p => p !== ['EV-', 'BOY'].join(''));
+  const violations = [];
+  for (const file of files) {
+    const content = readFileSync(file, 'utf8');
+    const rel = relative(webRoot, file);
+    for (const pat of webForbidden) {
+      if (content.includes(pat)) {
+        violations.push(`${rel} matched forbidden token`);
+      }
+    }
+  }
+  assert.deepEqual(violations, []);
 });

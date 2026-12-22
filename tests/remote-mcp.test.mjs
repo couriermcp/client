@@ -39,7 +39,7 @@ const DRAFT_ARGS = {
 
 test('tool table and scopes: commit with print needs mcp:print too; names are masked', () => {
   assert.equal(MCP_CAP, 'mcp.v1');
-  assert.equal(Object.keys(REMOTE_TOOLS).length, 23);
+  assert.equal(Object.keys(REMOTE_TOOLS).length, 24);
   assert.deepEqual(requiredRemoteScopes('couriermcp_shipment_commit', {print: true}), ['mcp:commit', 'mcp:print']);
   assert.deepEqual(requiredRemoteScopes('couriermcp_shipment_commit', {}), ['mcp:commit']);
   assert.equal(requiredRemoteScopes('couriermcp_login_start'), null);
@@ -53,7 +53,7 @@ test('poll advertises caps:[mcp.v1]; HTTP-delivered calls reply via /v1/relay/mc
   try {
     await ctx.watcher.pollOnce();
     const poll = ctx.relay.calls.find(c => c.path === '/v1/relay/poll');
-    assert.deepEqual(poll.body.caps, ['mcp.v1']);
+    assert.deepEqual(poll.body.caps, ['mcp.v1', 'sf.pickup.v1']);
 
     const f = frame('couriermcp_status');
     ctx.relay.mcpCalls.push(f);
@@ -297,7 +297,7 @@ test('WebSocket mcp_call: mcp_ack is sent synchronously, the reply follows on th
     const ws = FakeSocket.last;
     await ws.onopen();
     assert.equal(ws.sent[0].type, 'hello');
-    assert.deepEqual(ws.sent[0].caps, ['mcp.v1']);
+    assert.deepEqual(ws.sent[0].caps, ['mcp.v1', 'sf.pickup.v1']);
     ws.onmessage({data: JSON.stringify({type: 'hello.ok'})});
 
     const f = frame('couriermcp_status');

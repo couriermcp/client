@@ -12,6 +12,7 @@ export const SERVER_INSTRUCTIONS = [
   '4. When couriermcp_auth_login returns starting/awaiting_human, present desktopUrl (this computer only) and mobileUrl (for phone/remote when ready) and short-poll with couriermcp_action_poll (default 15s). Never ask the owner for passwords, PINs, SMS codes, verifyTokens, or cookies in chat.',
   '5. On auth_required / login_required, guide login for requiredChannel; on book_uncertain, NEVER retry the same reference — reconcile first via couriermcp_shipment_track or couriermcp_shipment_list; on verify_pending for browser channels (jd.portal / jd.web_send), instruct the owner to quit Chrome with ⌘Q (Ctrl+Q) and verify via couriermcp_auth_renew.',
   '6. Always call couriermcp_label_preview before couriermcp_label_print. Show textFit and any textLinesOmitted to the owner (prefer shortening the packing slip) and wait for explicit approval before printing.',
+  '7. For SF Express HK self-pickup (Smart Lockers H852..., SF Stations 852..., 7-Eleven/OK & partner shops), search with couriermcp_sf_search_points and pass recipient.pickupPointCode (verify restricted:true warnings before confirming). JD Logistics HK supports door-to-door street addresses only.',
 ].join('\n');
 
 const AUTH_CHANNEL_ENUM = ['sf.app', 'sf.website', 'jd.app', 'jd.web_send', 'jd.portal'];
@@ -54,13 +55,15 @@ const DRAFT_INPUT_SCHEMA = {
     sender: {type: 'object'},
     recipient: {
       type: 'object',
-      required: ['name', 'address'],
+      required: ['name'],
+      description: 'Provide address (door-to-door) or pickupPointCode (SF Express HK self-pickup only, e.g. H852BB86P or 852M). JD HK is door-to-door only.',
       properties: {
         name: {type: 'string'},
         phone: {type: 'string'},
         mobile: {type: 'string'},
         address: {type: 'string'},
         district: {type: 'string'},
+        pickupPointCode: {type: 'string', maxLength: 24},
       },
     },
   },
@@ -80,6 +83,22 @@ export const MCP_TOOLS = [
       type: 'object',
       required: ['address'],
       properties: {address: {type: 'string', minLength: 2}},
+      additionalProperties: false,
+    },
+    annotations: ANNOTATIONS.readOnlyWorld,
+  },
+  {
+    name: 'couriermcp_sf_search_points',
+    description: 'Search Hong Kong SF Express Smart Lockers (H852...), SF Stations (852...), 7-Eleven/OK convenience stores, and partner pickup points. Check restricted:true (residents/staff only) and maxWeightKgHint before choosing a point. SF Express only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        code: {type: 'string', maxLength: 24},
+        query: {type: 'string', maxLength: 100},
+        district: {type: 'string', maxLength: 40},
+        type: {type: 'string', enum: ['all', 'locker', 'station', 'cvs', 'partner']},
+        limit: {type: 'integer', minimum: 1, maximum: 30},
+      },
       additionalProperties: false,
     },
     annotations: ANNOTATIONS.readOnlyWorld,
@@ -573,6 +592,7 @@ function normalizePollArgs(args) {
 const LOCAL_HANDLERS = {
   couriermcp_status: engine => engine.getStatus(),
   couriermcp_resolve_hk_district: (engine, args) => engine.resolveHkDistrict(args.address),
+  couriermcp_sf_search_points: (engine, args) => engine.searchSfPoints(args),
   couriermcp_shipment_draft: (engine, args) => engine.draftShipment(normalizeDraftArgs(args), {source: 'mcp'}),
   couriermcp_shipment_commit: (engine, args) => engine.commitShipment(args),
   couriermcp_shipment_track: (engine, args) => (
@@ -642,6 +662,15 @@ const carrierSchema = carrier => {
         weightKg: 1,
         quantity: 1,
         recipient: EXAMPLE_RECIPIENT,
+      },
+      selfPickupExample: {
+        carrier: 'sf',
+        reference: 'DEMO-1002',
+        payMethod: 'receiver',
+        cargoName: '一盒文具',
+        weightKg: 1,
+        quantity: 1,
+        recipient: {name: '陳生', phone: '91234567', pickupPointCode: 'H852BB86P'},
       },
       payMethods: {
         '1': '寄付現結 (sender / 寄付 / 寄付現結)',

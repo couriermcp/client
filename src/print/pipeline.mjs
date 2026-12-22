@@ -5,6 +5,7 @@ import {join} from 'node:path';
 import {promisify} from 'node:util';
 import {atomicWriteJson} from '../core/config-store.mjs';
 import {runtimePaths} from '../core/paths.mjs';
+import {extractCaretSfPointCode, normalizeSfPointCode, stripSfAddressDecorators} from '../core/sf-points-guard.mjs';
 import {
   PRINT_PREVIEW_TTL_MS,
   PrintJournal,
@@ -72,10 +73,15 @@ export function packingSpec({waybillNo, reference = null, items = [], recipient 
     const qty = Number.isInteger(item?.qty) ? ` × ${item.qty}` : '';
     return clip(`${item?.name || ''}${qty}`);
   }).filter(Boolean);
+  const pt = recipient?.pickupPoint && typeof recipient.pickupPoint === 'object' ? recipient.pickupPoint : null;
+  const ptCode = pt?.serviceCode || normalizeSfPointCode(recipient?.pickupPointCode) || extractCaretSfPointCode(recipient?.address);
+  const ptName = pt?.name || '';
+  const cleanAddr = recipient?.address ? stripSfAddressDecorators(recipient.address) : (pt?.address || '');
   const recipientLines = recipient ? [
     clip([recipient.name, recipient.phone || recipient.mobile].filter(Boolean).join('  ')),
-    clip(recipient.district || ''),
-    clip(recipient.address || ''),
+    ...(ptCode ? [clip(`自取點：${ptCode}${ptName ? ` ${ptName}` : ''}`)] : []),
+    clip(pt?.hkDistrict18 || recipient.district || ''),
+    clip(cleanAddr),
   ].filter(Boolean) : [];
   return {
     title: clip(shopName ? `${shopName} 出貨單 / Packing slip` : '出貨單 / Packing slip'),

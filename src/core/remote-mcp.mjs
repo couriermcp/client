@@ -9,6 +9,7 @@ import {carrierStatusView, validateCustomerPayload} from './watch.mjs';
 import {PrintJournal, WAYBILL_RE, assertTruncationAcknowledged, verifyPrintPreviewId} from '../print/paper-guard.mjs';
 
 export const MCP_CAP = 'mcp.v1';
+export const SF_PICKUP_CAP = 'sf.pickup.v1';
 
 /**
  * The only tools a remote AI connection may run, with the scope each needs.
@@ -17,6 +18,7 @@ export const MCP_CAP = 'mcp.v1';
 export const REMOTE_TOOLS = Object.freeze({
   couriermcp_status: 'mcp:read',
   couriermcp_resolve_hk_district: 'mcp:read',
+  couriermcp_sf_search_points: 'mcp:read',
   couriermcp_products_list: 'mcp:read',
   couriermcp_orders_recent: 'mcp:read',
   couriermcp_shipment_track: 'mcp:read',
@@ -61,7 +63,7 @@ const LINK_ID_RE = /^[A-Za-z0-9_-]{22}$/;
 const AGENT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const STATE_TTL_MS = 7 * 86400000;
 const DRAFT_KEYS = ['carrier', 'payMethod', 'paymentWayCode', 'reference', 'service', 'weightKg', 'volumeM3', 'volumeCm3', 'quantity', 'bookChannel', 'pickupStart', 'cargoName', 'remark', 'pickupRemark', 'expressFallbackApproved'];
-const RECIPIENT_KEYS = ['name', 'phone', 'mobile', 'address', 'district'];
+const RECIPIENT_KEYS = ['name', 'phone', 'mobile', 'address', 'district', 'pickupPointCode'];
 
 /** 陳大文 -> 陳**, Chan Tai Man -> C*** (never the full name). */
 export function maskName(name) {
@@ -188,6 +190,13 @@ export class RemoteMcpHost {
     switch (name) {
       case 'couriermcp_status': return toolResult(await this.status());
       case 'couriermcp_resolve_hk_district': return toolResult((await engine.resolveHkDistrict(String(args.address || '').slice(0, 300))).result);
+      case 'couriermcp_sf_search_points': return toolResult(await engine.searchSfPoints({
+        code: typeof args.code === 'string' ? args.code.slice(0, 24) : '',
+        query: typeof args.query === 'string' ? args.query.slice(0, 100) : '',
+        district: typeof args.district === 'string' ? args.district.slice(0, 40) : '',
+        type: typeof args.type === 'string' ? args.type.slice(0, 16) : 'all',
+        limit: args.limit != null ? Number(args.limit) : 10,
+      }));
       case 'couriermcp_products_list': return toolResult(await engine.products.list());
       case 'couriermcp_products_save': return toolResult(await engine.products.save({baseRev: args.baseRev, items: args.items}));
       case 'couriermcp_orders_recent': return toolResult(await this.ordersRecent(args));
@@ -275,10 +284,15 @@ export class RemoteMcpHost {
     if (owned) {
       const preview = await this.engine.safety.getPreview(owned[0]);
       const shipment = preview?.payload?.shipment || {};
-      return {carrier: owned[1].carrier, appointmentNo: owned[1].appointmentNo || null, recipient: shipment.recipient || null, reference: shipment.reference || null, items: shipment.items || []};
+      const pickupPoint = preview?.payload?.workerPrepared?.pickupPoint || null;
+      const recipient = shipment.recipient ? {...shipment.recipient, ...(pickupPoint ? {pickupPoint} : {})} : null;
+      return {carrier: owned[1].carrier, appointmentNo: owned[1].appointmentNo || null, recipient, reference: shipment.reference || null, items: shipment.items || []};
     }
     const item = visibleItems((await this.engine.batch.load()).items, scopeOf(agentId)).find(row => row.state === 'booked' && row.waybillNo === waybillNo);
-    if (item) return {carrier: item.carrier, appointmentNo: item.appointmentNo || null, recipient: item.shipment?.recipient || null, reference: item.reference, items: item.packing || []};
+    if (item) {
+      const recipient = item.shipment?.recipient ? {...item.shipment.recipient, ...(item.pickupPoint ? {pickupPoint: item.pickupPoint} : {})} : null;
+      return {carrier: item.carrier, appointmentNo: item.appointmentNo || null, recipient, reference: item.reference, items: item.packing || []};
+    }
     return null;
   }
 
@@ -401,7 +415,12 @@ export class RemoteMcpHost {
       if (job.envelope) {
         try {
           const payload = validateCustomerPayload(await this.watcher.decryptOrder(job));
-          recipient = {name: maskName(payload.name), district: payload.district};
+          const district = job.pickupPoint?.hkDistrict18 || payload.district || null;
+          recipient = {
+            name: maskName(payload.name),
+            district,
+            ...(payload.deliveryMode === 'self_pickup' || job.pickupPoint ? {deliveryMode: 'self_pickup'} : {}),
+          };
         } catch { /* unreadable envelope */ }
       }
       orders.push({
@@ -492,7 +511,18 @@ export class RemoteMcpHost {
     }
     const carrier = preview.payload.carrier;
     const recipient = preview.payload.shipment?.recipient;
-    const base = {agentId, carrier, quoteHkd, recipient: recipient ? {name: maskName(recipient.name), district: recipient.district || null} : null, at: Date.now()};
+    const pickupPoint = preview.payload.workerPrepared?.pickupPoint || null;
+    const base = {
+      agentId,
+      carrier,
+      quoteHkd,
+      recipient: recipient ? {
+        name: maskName(recipient.name),
+        district: pickupPoint?.hkDistrict18 || recipient.district || null,
+        ...(pickupPoint ? {deliveryMode: 'self_pickup'} : {}),
+      } : null,
+      at: Date.now(),
+    };
     await this.updateState(s => { s.commits[draftId] = {...base, state: 'in_progress'}; });
 
     let result;
@@ -634,10 +664,12 @@ export class RemoteMcpHost {
     if (!entry || entry.state !== 'booked') return;
     const preview = await this.engine.safety.getPreview(draftId);
     const shipment = preview?.payload?.shipment || {};
+    const pickupPoint = preview?.payload?.workerPrepared?.pickupPoint || null;
+    const recipient = shipment.recipient ? {...shipment.recipient, ...(pickupPoint ? {pickupPoint} : {})} : null;
     await this.setPrint(draftId, {state: 'printing', at: new Date().toISOString()});
     const print = await this.watcher.printWaybill({
       carrier: entry.carrier, waybillNo: entry.waybillNo, appointmentNo: entry.appointmentNo,
-      items: shipment.items || (shipment.cargoName ? [shipment.cargoName] : []), recipient: shipment.recipient || null,
+      items: shipment.items || (shipment.cargoName ? [shipment.cargoName] : []), recipient,
       reference: shipment.reference || null, remark: shipment.remark || null,
     });
     await this.setPrint(draftId, print);

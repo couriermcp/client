@@ -1,5 +1,6 @@
 import {runtimePaths} from '../core/paths.mjs';
 import {HK_DISTRICT_MAP, normalizeHkDistrict} from '../core/hk-district.mjs';
+import {looksLikeSfPickupForJd} from '../core/sf-points-guard.mjs';
 import {codeError, loadSignedWebConfig, pageCall, readAcrossRedirect, withChromeSession} from '../browser/cdp.mjs';
 
 export {HK_DISTRICT_MAP, normalizeHkDistrict};
@@ -68,6 +69,8 @@ export function webCubicMetres(input, send) {
 export function webSendPlan(input, webConfig) {
   const send = webConfig.send;
   if (resolveJdBookChannel(input) !== 'web') throw codeError('book_channel_invalid', {notSent: true});
+  const jdGuard = looksLikeSfPickupForJd(input?.recipient);
+  if (jdGuard.blocked) throw codeError('jd_sf_pickup_point_unsupported', {notSent: true, ...(jdGuard.code ? {pickupPointCode: jdGuard.code} : {})});
   const payMethod = normalizeJdPayMethod(input.payMethod);
   if (!send.payLabel[payMethod]) throw codeError('web_monthly_unavailable', {notSent: true});
   const service = input.service ?? 'standard';
