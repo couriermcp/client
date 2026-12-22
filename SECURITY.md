@@ -14,6 +14,9 @@
 5. **Approval & Spending Guardrails**:
    - `approvalMode` defaults to `confirm_each` and is strictly read-only from MCP and REST adapters.
    - Remote AI bookings enforce cumulative daily caps (`remoteLimits`) and single-use immutable `draftId` / `batchReviewId` / `printPreviewId` tokens.
+6. **Honest Mode Separation (Local/AI vs. Free Web Shop)**:
+   - **Local / AI Mode**: Zero cloud database — recipient details exist only in volatile RAM while compiling the carrier request.
+   - **Free Web Shop Mode (`seller.couriermcp.com` / `buyer.couriermcp.com` + Desktop Printer)**: Buyer delivery details, locker codes, and payment screenshots are encrypted in the browser before storage in the shop's isolated store, decryptable only by the seller's unlocked devices, authorised helpers, and paired print computer; old payment slips are auto-purged. Carrier credentials remain 100% local on the print computer.
 
 ## Reporting a Vulnerability
 
