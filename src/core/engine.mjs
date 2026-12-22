@@ -710,6 +710,10 @@ export class CourierEngine {
     recipient = null,
     reference = null,
     remark = null,
+    shopName = null,
+    sender = null,
+    stickerCode = null,
+    checkboxItems = false,
     freshLabel,
     includeThumbnail = true,
   } = {}, {printer = null} = {}) {
@@ -723,6 +727,10 @@ export class CourierEngine {
       recipient,
       reference: reference || job?.reference || null,
       remark,
+      ...(shopName != null ? {shopName} : {}),
+      ...(sender != null ? {sender} : {}),
+      ...(stickerCode != null ? {stickerCode} : {}),
+      ...(checkboxItems ? {checkboxItems: true} : {}),
       freshLabel: freshLabel ?? carrier !== 'jd',
       includeThumbnail,
     });
