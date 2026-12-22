@@ -16,7 +16,8 @@ export const EXPECTED_SHEET_HEIGHT = 2100;
 export const HALF_PAGE_KEY = 'CourierMCP-HalfPage';
 export const HALF_PAGE_VALUE = 'v1';
 export const SLIP_KEY = 'CourierMCP-Slip';
-export const RENDER_SCRIPT = fileURLToPath(new URL('./render-half-page.py', import.meta.url));
+const RAW_RENDER_SCRIPT = fileURLToPath(new URL('./render-half-page.py', import.meta.url));
+export const RENDER_SCRIPT = RAW_RENDER_SCRIPT.replace(/([\\/])app\.asar([\\/])/, '$1app.asar.unpacked$2');
 export const PRINT_PREVIEW_TTL_MS = 24 * 3600 * 1000;
 export const SHEET_NAME_RE = /^((?:SF|JD)[A-Z0-9]{8,20})-half-page\.png$/;
 
@@ -88,7 +89,7 @@ export async function verifySlipWithRenderer({file, id, carrier, execImpl = exec
   if (trustedGridsFile) args.push('--trusted-grids', trustedGridsFile);
   let stdout;
   try {
-    ({stdout} = await execImpl(py, args, {timeout: 120000, maxBuffer: 1024 * 1024}));
+    ({stdout} = await execImpl(py, args, {timeout: 120000, maxBuffer: 1024 * 1024, windowsHide: true}));
   } catch (err) {
     const reported = String(err?.stderr || '').trim().split('\n').pop();
     throw codeError(reported === 'half_page_required' ? 'half_page_required' : 'label_not_platform', {notSent: true});

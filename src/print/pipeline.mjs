@@ -206,6 +206,7 @@ export async function runRenderer(args, {execImpl = execFileAsync, python = null
     ({stdout} = await execImpl(py, [RENDER_SCRIPT, ...args], {
       timeout: 180000,
       maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
       env: {...process.env, PYTHONDONTWRITEBYTECODE: '1'},
     }));
   } catch (err) {
@@ -226,6 +227,7 @@ export async function renderThumbnailPng(pngPath, {execImpl = execFileAsync, pyt
     const {stdout} = await execImpl(py, ['-c', THUMBNAIL_PY, pngPath, String(maxBytes)], {
       timeout: 15000,
       maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
       env: {...process.env, PYTHONDONTWRITEBYTECODE: '1'},
     });
     const b64 = String(stdout || '').trim();
@@ -414,7 +416,7 @@ export function createHalfPagePrinter({
         const config = await engine.getConfig();
         if ((config.printer?.paperMode || 'half_a4') === 'half_a4' && (await targetPrinter(config))) {
           const py = python || (await resolvePython({execImpl}));
-          await execImpl(py, ['-c', 'import PIL']);
+          await execImpl(py, ['-c', 'import PIL'], {windowsHide: true});
           ok = true;
         }
       } catch {

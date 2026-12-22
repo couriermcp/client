@@ -97,7 +97,7 @@ const WSL_POWERSHELL_FALLBACK = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/
 
 function spawnPsOnce(binary, encoded, payload, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {stdio: ['pipe', 'pipe', 'pipe']});
+    const child = spawn(binary, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true});
     let stdout = '';
     let stderr = '';
     let settled = false;

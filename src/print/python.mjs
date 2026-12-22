@@ -23,7 +23,7 @@ export const isPythonCommand = cmd => typeof cmd === 'string' && /(?:^|[\\/])pyt
 async function probeModules(cmd, modules, execImpl) {
   const code = modules.length ? modules.map(name => `import ${name}`).join(';') : 'import sys';
   try {
-    await execImpl(cmd, ['-c', code], {timeout: 5000, maxBuffer: 64 * 1024});
+    await execImpl(cmd, ['-c', code], {timeout: 5000, maxBuffer: 64 * 1024, windowsHide: true});
     return true;
   } catch {
     return false;

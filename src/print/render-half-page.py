@@ -61,7 +61,7 @@ SLIP_KEY = 'CourierMCP-Slip'
 EXIT_REFUSED = 1
 EXIT_IMAGE_HOST_DENIED = 3
 
-FONTS = [
+CJK_SYSTEM_FONTS = [
     '/Library/Fonts/Arial Unicode.ttf',
     '/System/Library/Fonts/Hiragino Sans GB.ttc',
     '/System/Library/Fonts/STHeiti Medium.ttc',
@@ -71,9 +71,18 @@ FONTS = [
     '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc',
     '/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc',
     'C:/Windows/Fonts/msjh.ttc',
+    'C:/Windows/Fonts/msjhl.ttc',
+    'C:/Windows/Fonts/msyh.ttc',
+    'C:/Windows/Fonts/mingliu.ttc',
+]
+
+LATIN_FALLBACK_FONTS = [
+    'C:/Windows/Fonts/arial.ttf',
     '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
     '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
 ]
+
+FONTS = CJK_SYSTEM_FONTS + LATIN_FALLBACK_FONTS
 
 
 class HalfPageError(Exception):
@@ -119,11 +128,21 @@ def flatten_image(image):
 _FONT_CACHE = {}
 
 
+def _bundled_font_candidates():
+    out = []
+    font_dir = os.environ.get('COURIERMCP_FONTS_DIR', '').strip()
+    if font_dir and os.path.isdir(font_dir):
+        for name in sorted(os.listdir(font_dir)):
+            if name.lower().endswith(('.ttf', '.otf', '.ttc')):
+                out.append(os.path.join(font_dir, name))
+    return out
+
+
 def load_font(size_pt):
     size = max(1, int(round(float(size_pt) * DPI / 72.0)))
     if size in _FONT_CACHE:
         return _FONT_CACHE[size]
-    for path in FONTS:
+    for path in CJK_SYSTEM_FONTS + _bundled_font_candidates() + LATIN_FALLBACK_FONTS:
         if Path(path).exists():
             try:
                 font = ImageFont.truetype(path, size)
@@ -320,7 +339,8 @@ def compose_sheet(label, width_mm, height_mm, text, fit='native', start_pt=TEXT_
 
 
 def write_private(path, data):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0)
+    fd = os.open(path, flags, 0o600)
     try:
         if hasattr(os, 'fchmod'):
             os.fchmod(fd, 0o600)
