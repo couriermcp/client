@@ -16,7 +16,7 @@
    - Remote AI bookings enforce cumulative daily caps (`remoteLimits`) and single-use immutable `draftId` / `batchReviewId` / `printPreviewId` tokens.
 6. **Honest Mode Separation (Local/AI vs. Free Web Shop)**:
    - **Local / AI Mode**: Zero cloud database — recipient details exist only in volatile RAM while compiling the carrier request.
-   - **Free Web Shop Mode (`seller.couriermcp.com` / `buyer.couriermcp.com` + Desktop Printer)**: Buyer delivery details, locker codes, and payment screenshots are encrypted in the browser before storage in the shop's isolated store, decryptable only by the seller's unlocked devices, authorised helpers, and paired print computer; old payment slips are auto-purged. Carrier credentials remain 100% local on the print computer.
+   - **Free Web Shop Mode (`seller.couriermcp.com` / `buyer.couriermcp.com` + Desktop Printer)**: Buyer submissions encrypt in the browser before upload and are stored at rest under per-shop server-managed AES-256-GCM envelope encryption bound to the shop owner's account, allowing the server to decrypt orders, customer profiles, and payment slips exclusively for the authenticated shop owner across browsers/devices (helpers never receive decrypted buyer phones, addresses, or slips) while paired print computers decrypt locally; old payment slips are auto-purged. Carrier credentials remain 100% local on the print computer.
 
 ## Reporting a Vulnerability
 

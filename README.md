@@ -45,7 +45,7 @@ CourierMCP treats every MCP-capable AI agent and automation workflow equally:
 | **Grok Bot** | `couriermcp setup --host grokbot` | Supported | [docs/grok-bot](https://couriermcp.com/docs/grok-bot) |
 | **Hermes Agent** | `couriermcp setup --host hermes` | Bearer / Config YAML | [docs/hermes](https://couriermcp.com/docs/hermes) |
 | **Meta Muse (WhatsApp & CLI)** | `couriermcp setup --host muse` | OAuth 2.1 Custom Connector | [docs/meta-muse](https://couriermcp.com/docs/meta-muse) |
-| **Free Web Shop + Desktop Printer** | Browser (`seller.couriermcp.com`) + macOS `.dmg` / Windows `.exe` | Built-In E2EE | [shop-guide](https://couriermcp.com/shop-guide) |
+| **Free Web Shop + Desktop Printer** | Browser (`seller.couriermcp.com`) + macOS `.dmg` / Windows `.exe` | Per-Shop Account-Synced Envelope Encryption | [shop-guide](https://couriermcp.com/shop-guide) |
 | **Local Web Order Helper** | `couriermcp desk` (`127.0.0.1:3782/desk`) | 100% Local | [setup](https://couriermcp.com/setup) |
 | **REST API / CLI / n8n** | `couriermcp serve` (`127.0.0.1:3781/api/v1/*`) | Loopback Only | [docs/rest-api-cli](https://couriermcp.com/docs/rest-api-cli) |
 
